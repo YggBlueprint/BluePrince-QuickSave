@@ -2,7 +2,7 @@ using Il2CppHutongGames.PlayMaker;
 using Il2CppHutongGames.PlayMaker.Actions;
 using MelonLoader;
 
-namespace QuickSave.DebugUtils
+namespace YggBpQuickSave.DebugUtils
 {
     public static class ActionLoggingUtilities
     {

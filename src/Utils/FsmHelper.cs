@@ -1,81 +1,139 @@
-using UnityEngine;
-using MelonLoader;
+using System;
 using Il2Cpp;
 using Il2CppHutongGames.PlayMaker;
+using MelonLoader;
+using UnityEngine;
 
-namespace QuickSave.Utils
+namespace YggBpQuickSave.Utils
 {
     /// <summary>
-    /// Centralised helpers for reading and writing PlayMaker FSM variables.
-    /// All Get methods return a nullable value type: <c>null</c> means "not found",
-    /// and a detailed error is always logged so callers don't need to.
+    /// Indexed-loop, SceneCache-backed PlayMaker FSM helpers (zero foreach on Il2Cpp arrays).
     /// </summary>
     public static class FsmHelper
     {
         private static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
 
-        // -------------------------------------------------------------------------
-        // GetFsmInt
-        // -------------------------------------------------------------------------
+        public static PlayMakerFSM FindFsm(GameObject go, string fsmName = null)
+        {
+            if (go == null) return null;
+            var fsms = go.GetComponents<PlayMakerFSM>();
+            if (fsms == null || fsms.Length == 0) return null;
+            if (string.IsNullOrEmpty(fsmName)) return fsms[0];
+            for (int i = 0; i < fsms.Length; i++)
+            {
+                if (fsms[i] != null && string.Equals(fsms[i].FsmName, fsmName, StringComparison.Ordinal))
+                    return fsms[i];
+            }
+            return fsms[0];
+        }
 
-        /// <summary>
-        /// Reads an <c>FsmInt</c> variable from any FSM on the GameObject at
-        /// <paramref name="goPath"/>. Returns <c>null</c> and logs an error on failure.
-        /// </summary>
-        public static int? GetFsmInt(string goPath, string varName)
+        public static int? GetFsmInt(string goPath, string varName, bool logError = true)
         {
             try
             {
-                GameObject go = GameObject.Find(goPath);
+                var go = SceneCache.FindByPath(goPath);
                 if (go == null)
                 {
-                    Logger.Error($"[FsmHelper] GetFsmInt: GameObject not found: '{goPath}'");
+                    if (logError) Logger.Error($"[FsmHelper] GetFsmInt: GameObject not found: '{goPath}'");
                     return null;
                 }
 
-                foreach (var fsm in go.GetComponents<PlayMakerFSM>())
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
                 {
-                    var v = fsm.FsmVariables.GetFsmInt(varName);
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmInt(varName);
                     if (v != null) return v.Value;
                 }
 
-                Logger.Error($"[FsmHelper] GetFsmInt: FsmInt '{varName}' not found on '{goPath}'");
+                if (logError) Logger.Error($"[FsmHelper] GetFsmInt: FsmInt '{varName}' not found on '{goPath}'");
                 return null;
             }
-            catch (System.Exception ex)
+            catch (Exception ex)
             {
-                Logger.Error($"[FsmHelper] GetFsmInt('{goPath}', '{varName}'): {ex.Message}");
+                if (logError) Logger.Error($"[FsmHelper] GetFsmInt('{goPath}', '{varName}'): {ex.Message}");
                 return null;
             }
         }
 
-        // -------------------------------------------------------------------------
-        // SetFsmInt
-        // -------------------------------------------------------------------------
-
-        /// <summary>
-        /// Writes <paramref name="value"/> to an <c>FsmInt</c> variable on the first
-        /// matching FSM on the GameObject at <paramref name="goPath"/>, then sends each
-        /// of <paramref name="sendEvents"/> to that FSM. Logs an error on failure.
-        /// </summary>
-        public static void SetFsmInt(string goPath, string varName, int value, string[] sendEvents = null)
+        public static bool? GetFsmBool(string goPath, string varName, bool logError = false)
         {
             try
             {
-                GameObject go = GameObject.Find(goPath);
+                var go = SceneCache.FindByPath(goPath);
+                if (go == null) return null;
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
+                {
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmBool(varName);
+                    if (v != null) return v.Value;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                if (logError) Logger.Error($"[FsmHelper] GetFsmBool('{goPath}', '{varName}'): {ex.Message}");
+                return null;
+            }
+        }
+
+        public static string GetFsmString(string goPath, string varName)
+        {
+            try
+            {
+                var go = SceneCache.FindByPath(goPath);
+                if (go == null) return null;
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
+                {
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmString(varName);
+                    if (v != null) return v.Value;
+                }
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool SetFsmInt(string goPath, string varName, int value, string[] sendEvents = null)
+        {
+            try
+            {
+                var go = SceneCache.FindByPath(goPath);
                 if (go == null)
                 {
                     Logger.Error($"[FsmHelper] SetFsmInt: GameObject not found: '{goPath}'");
-                    return;
+                    return false;
                 }
 
                 PlayMakerFSM targetFsm = null;
-                foreach (var fsm in go.GetComponents<PlayMakerFSM>())
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
                 {
-                    var v = fsm.FsmVariables.GetFsmInt(varName);
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmInt(varName);
                     if (v != null)
                     {
                         v.Value = value;
+                        // Zero any "*Adjustment Amount" variable on HUD counter FSMs so sending "Update"
+                        // refreshes the display without re-applying stale morning/pickup deltas (e.g. +2 Gems).
+                        var ints = fsm.FsmVariables.IntVariables;
+                        if (ints != null)
+                        {
+                            for (int j = 0; j < ints.Length; j++)
+                            {
+                                if (ints[j] != null && ints[j].Name.EndsWith("Adjustment Amount", StringComparison.OrdinalIgnoreCase))
+                                    ints[j].Value = 0;
+                            }
+                        }
                         targetFsm = fsm;
                         break;
                     }
@@ -84,18 +142,66 @@ namespace QuickSave.Utils
                 if (targetFsm == null)
                 {
                     Logger.Error($"[FsmHelper] SetFsmInt: FsmInt '{varName}' not found on '{goPath}'");
-                    return;
+                    return false;
                 }
 
-                var events = sendEvents ?? new[] { "Update" };
-                foreach (var ev in events)
-                    if (!string.IsNullOrEmpty(ev)) targetFsm.SendEvent(ev);
-
-                Logger.Msg($"[FsmHelper] Set '{varName}' = {value} on '{goPath}'");
+                if (sendEvents != null)
+                {
+                    for (int i = 0; i < sendEvents.Length; i++)
+                    {
+                        if (!string.IsNullOrEmpty(sendEvents[i]))
+                            targetFsm.SendEvent(sendEvents[i]);
+                    }
+                }
+                return true;
             }
-            catch (System.Exception ex)
+            catch (Exception ex)
             {
                 Logger.Error($"[FsmHelper] SetFsmInt('{goPath}', '{varName}', {value}): {ex.Message}");
+                return false;
+            }
+        }
+
+        public static bool SetFsmBool(string goPath, string varName, bool value)
+        {
+            try
+            {
+                var go = SceneCache.FindByPath(goPath);
+                if (go == null) return false;
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
+                {
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmBool(varName);
+                    if (v != null)
+                    {
+                        v.Value = value;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SendEvent(string goPath, string eventName, string fsmName = null)
+        {
+            try
+            {
+                var go = SceneCache.FindByPath(goPath);
+                if (go == null) return false;
+                var fsm = FindFsm(go, fsmName);
+                if (fsm == null) return false;
+                fsm.SendEvent(eventName);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
     }

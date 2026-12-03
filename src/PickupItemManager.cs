@@ -1,117 +1,167 @@
 using System;
-using UnityEngine;
-using MelonLoader;
-using BluePrince.Modding.QuickSave;
+using System.Collections.Generic;
 using Il2Cpp;
-using Vector3 = UnityEngine.Vector3;
+using Il2CppPathologicalGames;
+using MelonLoader;
+using YggBpQuickSave.Engine;
+using YggBpQuickSave.Schema;
+using YggBpQuickSave.Utils;
+using UnityEngine;
 
-namespace QuickSave
+namespace YggBpQuickSave
 {
+    /// <summary>
+    /// Captures and restores active world pickups in __SYSTEM/Pickup Spawn Pools,
+    /// including stateful pickups (dug DIRT PILEs, opened TRUNKs).
+    /// </summary>
     public static class PickupItemManager
     {
-        public static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
+        private static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
 
-        public static void SavePickupItems(SaveState saveState)
+        public static void Capture(QuickSaveDocument doc)
         {
-            GameObject itemsContainer = GameObject.Find("__SYSTEM/Pickup Spawn Pools");
-            if (itemsContainer == null)
+            doc.WorldPickups.Clear();
+            var container = SceneCache.PickupSpawnPoolsGo;
+            if (container == null)
             {
-                Logger.Warning("Could not find Pickup Spawn Pools for saving.");
+                Logger.Warning("[Pickups] Pickup Spawn Pools not found.");
                 return;
             }
 
-            for (int i = 0; i < itemsContainer.transform.childCount; i++)
+            int childCount = container.transform.childCount;
+            for (int i = 0; i < childCount; i++)
             {
-                Transform childTransform = itemsContainer.transform.GetChild(i);
-                if (!childTransform.gameObject.activeInHierarchy) continue;
+                var child = container.transform.GetChild(i);
+                if (child == null || !child.gameObject.activeInHierarchy) continue;
 
-                string name = childTransform.name;
-                int cloneIndex = name.IndexOf("(Clone)");
-                if (cloneIndex >= 0) name = name.Substring(0, cloneIndex);
+                string name = child.name ?? string.Empty;
+                int cloneIdx = name.IndexOf("(Clone)", StringComparison.Ordinal);
+                if (cloneIdx >= 0) name = name.Substring(0, cloneIdx).Trim();
 
-                var itemState = new PickupItemState
+                var snap = new PickupSnapshot
                 {
                     Name = name,
-                    Position = new BluePrince.Modding.QuickSave.Vector3
-                    {
-                        X = childTransform.position.x,
-                        Y = childTransform.position.y,
-                        Z = childTransform.position.z
-                    },
-                    Rotation = new BluePrince.Modding.QuickSave.Vector3
-                    {
-                        X = childTransform.eulerAngles.x,
-                        Y = childTransform.eulerAngles.y,
-                        Z = childTransform.eulerAngles.z
-                    }
+                    Position = new Vec3Dto(child.position),
+                    Rotation = new Vec3Dto(child.eulerAngles)
                 };
-                saveState.PickupItems.Add(itemState);
-            }
-            Logger.Msg($"Saved {saveState.PickupItems.Count} pickup items.");
-        }
 
-        public static void RestorePickupItems(SaveState saveState)
-        {
-            GameObject itemsContainer = GameObject.Find("__SYSTEM/Pickup Spawn Pools");
-            if (itemsContainer == null)
-            {
-                Logger.Warning("Could not find Pickup Spawn Pools for loading.");
-                return;
-            }
-
-            deactivateAllPickupItems();
-
-            var pool = itemsContainer.GetComponent<Il2CppPathologicalGames.SpawnPool>();
-            if (pool == null)
-            {
-                var components = itemsContainer.GetComponents<Component>();
-                foreach (var comp in components)
+                // Capture stateful pickup visuals/FSM state (e.g. dug DIRT PILEs, opened TRUNKs)
+                if (IsStatefulPickup(name))
                 {
-                    if (comp != null && comp.GetIl2CppType().Name == "SpawnPool")
+                    var fsm = FsmHelper.FindFsm(child.gameObject);
+                    if (fsm != null && !string.IsNullOrEmpty(fsm.ActiveStateName))
+                        snap.FsmState = fsm.ActiveStateName;
+
+                    int subCount = child.childCount;
+                    if (subCount > 0)
                     {
-                        pool = comp.TryCast<Il2CppPathologicalGames.SpawnPool>();
-                        break;
+                        snap.ChildActives = new Dictionary<string, bool>(subCount, StringComparer.Ordinal);
+                        for (int c = 0; c < subCount; c++)
+                        {
+                            var sc = child.GetChild(c);
+                            if (sc != null)
+                                snap.ChildActives[sc.name] = sc.gameObject.activeSelf;
+                        }
                     }
                 }
+
+                doc.WorldPickups.Add(snap);
+            }
+
+            Logger.Msg($"[Pickups] Captured {doc.WorldPickups.Count} active world pickup(s).");
+        }
+
+        public static void Restore(QuickSaveDocument doc)
+        {
+            var container = SceneCache.PickupSpawnPoolsGo;
+            if (container == null) return;
+
+            var pool = container.GetComponent<SpawnPool>();
+
+            // Despawn/deactivate all currently active pickups spawned by room Begin FSMs
+            int childCount = container.transform.childCount;
+            for (int i = 0; i < childCount; i++)
+            {
+                var child = container.transform.GetChild(i);
+                if (child == null || !child.gameObject.activeInHierarchy) continue;
+                if (pool != null)
+                {
+                    try { pool.Despawn(child); continue; }
+                    catch { }
+                }
+                child.gameObject.SetActive(false);
             }
 
             if (pool == null)
             {
-                Logger.Error("Could not find SpawnPool component on Pickup Spawn Pools.");
+                Logger.Warning("[Pickups] SpawnPool component missing on Pickup Spawn Pools.");
                 return;
             }
 
-            foreach (var item in saveState.PickupItems)
+            int restored = 0;
+            for (int i = 0; i < doc.WorldPickups.Count; i++)
             {
+                var item = doc.WorldPickups[i];
                 try
                 {
-                    Vector3 pos = new Vector3(item.Position.X, item.Position.Y, item.Position.Z);
-                    Quaternion rot = Quaternion.Euler(item.Rotation.X, item.Rotation.Y, item.Rotation.Z);
-                    pool.Spawn(item.Name, pos, rot);
+                    Vector3 pos = item.Position.ToVector3();
+                    Quaternion rot = Quaternion.Euler(item.Rotation.ToVector3());
+                    Transform spawned = null;
+                    try
+                    {
+                        spawned = pool.Spawn(item.Name, pos, rot);
+                    }
+                    catch
+                    {
+                        // Non-pooled special pickups (e.g. GEAR WRENCH, WATERING CAN) live in sharedassets2 rather than SpawnPool
+                        var prefab = FsmSnapshotter.ResolvePrefabByName(item.Name);
+                        if (prefab != null)
+                        {
+                            var inst = UnityEngine.Object.Instantiate(prefab, pos, rot, container.transform);
+                            inst.name = item.Name + "(Clone)";
+                            inst.SetActive(true);
+                            spawned = inst.transform;
+                        }
+                    }
+
+                    if (spawned == null)
+                    {
+                        Logger.Warning($"[Pickups] Could not spawn or instantiate pickup '{item.Name}'.");
+                        continue;
+                    }
+
+                    if (item.ChildActives != null && item.ChildActives.Count > 0)
+                    {
+                        foreach (var kv in item.ChildActives)
+                        {
+                            var sub = spawned.Find(kv.Key);
+                            if (sub != null && sub.gameObject.activeSelf != kv.Value)
+                                sub.gameObject.SetActive(kv.Value);
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(item.FsmState))
+                    {
+                        var fsm = FsmHelper.FindFsm(spawned.gameObject);
+                        if (fsm != null)
+                            FsmSnapshotter.RestoreFsmStateSafe(fsm, item.FsmState);
+                    }
+                    restored++;
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"Failed to spawn item {item.Name}: {ex.Message}");
+                    Logger.Warning($"[Pickups] Failed to spawn '{item.Name}': {ex.Message}");
                 }
             }
-            Logger.Msg($"Restored {saveState.PickupItems.Count} pickup items.");
+
+            Logger.Msg($"[Pickups] Restored {restored}/{doc.WorldPickups.Count} pickup(s).");
         }
 
-        private static void deactivateAllPickupItems()
+        private static bool IsStatefulPickup(string name)
         {
-            GameObject itemsContainer = GameObject.Find("__SYSTEM/Pickup Spawn Pools");
-            if (itemsContainer == null) return;
-
-            for (int i = 0; i < itemsContainer.transform.childCount; i++)
-            {
-                var child = itemsContainer.transform.GetChild(i).gameObject;
-                if (child.activeInHierarchy)
-                {
-                    Logger.Msg($"Deactivated pickup item: {child.name}");
-                    child.SetActive(false);
-                }
-            }
-            Logger.Msg("Deactivated all active pickup items.");
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("DIRT PILE", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("TRUNK", StringComparison.OrdinalIgnoreCase) >= 0;
         }
     }
 }

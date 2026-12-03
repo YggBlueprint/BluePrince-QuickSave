@@ -5,5 +5,5 @@ using Il2CppHutongGames.PlayMaker;
 using Il2CppHutongGames.PlayMaker.Actions;
 using UniverseLib.Utility;
 using PlayMakerDocumenter;
-using QuickSave;
-using QuickSave.DebugUtils;
+using YggBpQuickSave;
+using YggBpQuickSave.DebugUtils;

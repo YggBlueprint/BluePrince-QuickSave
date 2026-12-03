@@ -1,77 +1,148 @@
+using System;
+using System.Collections;
+using HarmonyLib;
+using Il2Cpp;
 using MelonLoader;
+using YggBpQuickSave.Api;
+using YggBpQuickSave.Config;
+#if DEBUG
+using YggBpQuickSave.DebugUtils;
+#endif
+using YggBpQuickSave.Engine;
+using YggBpQuickSave.UI;
+using YggBpQuickSave.Utils;
 using UnityEngine;
 using UnityEngine.SceneManagement;
-using System.IO;
-using Il2Cpp;
-using System.Collections;
-using QuickSave.DebugUtils;
 
-[assembly: MelonInfo(typeof(QuickSave.Core), "QuickSave", "1.0.0", "YggBlueprint", null)]
+[assembly: MelonInfo(typeof(YggBpQuickSave.Core), "YggBp-QuickSave", "0.9.0", "YggBlueprint", null)]
 [assembly: MelonGame("Dogubomb", "BLUE PRINCE")]
 
-namespace QuickSave
+namespace YggBpQuickSave
 {
     public class Core : MelonMod
     {
         public static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
+
+        private HarmonyLib.Harmony _harmony;
         private IEnumerator _quickLoadCoroutine;
+        private bool _isMainMenu;
+        private bool _isEstate;
 
         public override void OnInitializeMelon()
         {
-            Logger.Msg("QuickSave Initialized.");
+            QuickSaveConfig.Initialize();
+            RuleLoader.LoadAll();
+
+            _harmony = new HarmonyLib.Harmony("yggbp.quicksave.v2");
+            _harmony.PatchAll(typeof(FsmEnterStatePatch));
+            _harmony.PatchAll(typeof(FsmProcessEventPatch));
+
+            Logger.Msg("YggBp-QuickSave v0.9.0 initialized.");
         }
 
         public override void OnSceneWasInitialized(int buildIndex, string sceneName)
         {
-            Logger.Msg($"Scene Initialized: {sceneName}");
+            Logger.Msg($"[Core] Scene Initialized: {sceneName}");
+            SceneCache.Reset();
             FsmHookManager.OnSceneLoaded();
-            
-            if (sceneName == "Main Menu")
+            SafetyGuard.Reset();
+            DraftVariantTracker.Reset();
+            SceneBaselineTracker.Reset();
+            WorldStreamingManager.Reset();
+            ExplorationUiGuard.CancelWatchdog();
+            LoadScreenMask.Hide();
+
+            _isMainMenu = string.Equals(sceneName, "Main Menu", StringComparison.Ordinal);
+            _isEstate = string.Equals(sceneName, "Mount Holly Estate", StringComparison.Ordinal);
+
+            if (_isMainMenu)
             {
                 MainMenuManager.OnMainMenuReady();
-            } else if (sceneName == "Mount Holly Estate")
+            }
+            else if (_isEstate)
             {
                 InGameMenuManager.OnInGameSceneReady();
-                if (MainMenuManager.ShouldLoadQuicksave)
+
+                var dayGo = SceneCache.DayGo;
+                var dayFsm = FsmHelper.FindFsm(dayGo);
+                if (dayFsm != null)
                 {
-                    var dayFSM = GameObject.Find("/DAY").GetComponent<PlayMakerFSM>();
-                    // This seems like one of the last events before the day is done loading.
-                    FsmHookManager.AddCallbackToFsmState(dayFSM, "ZERO STAR", 0, (eventId) => {
-                        // Reset the flag so we don't load again if we call it a day.
-                        MainMenuManager.ShouldLoadQuicksave = false;
-                        Logger.Msg("[InGameMenu] Performing QuickLoad...");
-                        
-                        // Executed as a coroutine since we need to do this in two steps (pickups and player after placing rooms).
-                        _quickLoadCoroutine = SaveLoadManager.LoadFromSlot(MainMenuManager.CapturedProfileSlot);
-                        MelonCoroutines.Start(_quickLoadCoroutine);  
+                    // Show black fade early if we know we're about to QuickLoad
+                    if (MainMenuManager.ShouldLoadQuicksave)
+                        LoadScreenMask.Show("Loading estate...");
+
+                    FsmHookManager.OnStateEnter(dayFsm, "ZERO STAR", _ =>
+                    {
+                        SafetyGuard.DayBootComplete = true;
+                        InGameMenuManager.OnDayBootComplete();
+                        SceneBaselineTracker.CaptureInitialWorldBaselines();
+                        WorldStreamingManager.CaptureBaseline();
+
+                        if (MainMenuManager.ShouldLoadQuicksave)
+                        {
+                            MainMenuManager.ShouldLoadQuicksave = false;
+                            int currentDay = SafetyGuard.GetCurrentDay();
+                            if (!SafetyGuard.IsDayEligible(currentDay))
+                            {
+                                Logger.Warning($"[Core] DAY reached ZERO STAR on Day {currentDay} (< {SafetyGuard.MinimumQuickSaveDay}) -> skipping QuickLoad.");
+                                LoadScreenMask.Hide();
+                            }
+                            else
+                            {
+                                Logger.Msg("[Core] DAY reached ZERO STAR -> starting QuickLoad coroutine...");
+                                _quickLoadCoroutine = SaveLoadManager.LoadFromSlotCoroutine(MainMenuManager.CapturedProfileSlot);
+                                MelonCoroutines.Start(_quickLoadCoroutine);
+                            }
+                        }
                     });
+                }
+                else
+                {
+                    SafetyGuard.DayBootComplete = true;
+                    InGameMenuManager.OnDayBootComplete();
                 }
             }
         }
 
         public override void OnSceneWasUnloaded(int buildIndex, string sceneName)
         {
-            Logger.Msg($"Scene Unloaded: {sceneName}");
             FsmHookManager.OnSceneUnloaded();
-            
-            if (sceneName == "Main Menu")
-            {
+            SceneCache.Reset();
+            WorldStreamingManager.Reset();
+            ExplorationUiGuard.CancelWatchdog();
+            LoadScreenMask.Hide();
+
+            if (string.Equals(sceneName, "Main Menu", StringComparison.Ordinal))
                 MainMenuManager.OnMainMenuLeft();
-            }
+            else if (string.Equals(sceneName, "Mount Holly Estate", StringComparison.Ordinal))
+                InGameMenuManager.OnSceneReset();
+
+            _isMainMenu = false;
+            _isEstate = false;
         }
 
         public override void OnUpdate()
         {
             FsmHookManager.OnUpdate();
 
-            // Poll for profile changes while in the Main Menu.
-            // Horribly inefficient - ideally we'd attach to the /CURRENT SAVE object
-            // and listen for changes instead.
-            if (SceneManager.GetActiveScene().name == "Main Menu")
+            if (_isMainMenu)
+            {
                 MainMenuManager.OnUpdate();
+            }
+            else if (_isEstate)
+            {
+                DraftVariantTracker.Tick();
+                SceneBaselineTracker.Tick();
+#if DEBUG
+                DebugInputHandler.HandleInput();
+#endif
+            }
+        }
 
-            // For debugging, enable save states with CTRL+1, 2, 3 and load states with CTRL+SHIFT+1, 2, 3
-            DebugInputHandler.HandleInput();
+        public override void OnGUI()
+        {
+            if (LoadScreenMask.IsActive)
+                LoadScreenMask.OnGUI();
         }
     }
 }

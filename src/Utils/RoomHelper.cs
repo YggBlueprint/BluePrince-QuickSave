@@ -1,93 +1,67 @@
-using UnityEngine;
+using System;
+using Il2CppPathologicalGames;
 using MelonLoader;
-using Il2Cpp;
-using BluePrince.Modding.QuickSave;
-using Vector3 = UnityEngine.Vector3;
-using Column = BluePrince.Modding.QuickSave.Column;
-using Rank = BluePrince.Modding.QuickSave.Rank;
+using YggBpQuickSave.Schema;
+using YggBpQuickSave.Utils;
+using UnityEngine;
 
-namespace QuickSave.Utils
+namespace YggBpQuickSave.Utils
 {
-    // Internal cardinal direction constants: 0=North, 1=East, 2=South, 3=West
+    // Cardinal directions: 0=North, 1=East, 2=South, 3=West
     public static class RoomHelper
     {
-        public static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
+        private static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
 
-        /// <summary>
-        /// Returns the world-space cardinal direction (0=N, 1=E, 2=S, 3=W) a door faces
-        /// after applying the room's Y rotation, or null if the door name is unrecognised.
-        /// </summary>
         public static int? GetDoorWorldDir(string doorName, float rotationY)
         {
+            if (string.IsNullOrEmpty(doorName)) return null;
             int baseDir = -1;
-            if (doorName.Contains("N Door", System.StringComparison.OrdinalIgnoreCase)) baseDir = 0;
-            else if (doorName.Contains("E Door", System.StringComparison.OrdinalIgnoreCase)) baseDir = 1;
-            else if (doorName.Contains("S Door", System.StringComparison.OrdinalIgnoreCase)) baseDir = 2;
-            else if (doorName.Contains("W Door", System.StringComparison.OrdinalIgnoreCase)) baseDir = 3;
+            if (doorName.IndexOf("N Door", StringComparison.OrdinalIgnoreCase) >= 0) baseDir = 0;
+            else if (doorName.IndexOf("E Door", StringComparison.OrdinalIgnoreCase) >= 0) baseDir = 1;
+            else if (doorName.IndexOf("S Door", StringComparison.OrdinalIgnoreCase) >= 0) baseDir = 2;
+            else if (doorName.IndexOf("W Door", StringComparison.OrdinalIgnoreCase) >= 0) baseDir = 3;
             if (baseDir < 0) return null;
 
-            int rotationSteps = Mathf.RoundToInt(rotationY / 90f);
-            int finalDir = ((baseDir + rotationSteps) % 4 + 4) % 4;
-            return finalDir;
+            int rotationSteps = (int)MathF.Round(rotationY / 90f);
+            return ((baseDir + rotationSteps) % 4 + 4) % 4;
         }
 
-        /// <summary>Returns the (dx, dz) grid delta for a cardinal direction (0=N,1=E,2=S,3=W).</summary>
         public static (int dx, int dz) DirectionToDelta(int dir)
         {
             return dir switch
             {
-                0 => (0, 1),   // North
-                1 => (1, 0),   // East
-                2 => (0, -1),  // South
-                3 => (-1, 0),  // West
+                0 => (0, 1),
+                1 => (1, 0),
+                2 => (0, -1),
+                3 => (-1, 0),
                 _ => (0, 0)
             };
         }
 
         public static void PlaceDeadEnd(Vector3 worldPos, int direction)
         {
-            GameObject spawnPoolGo = GameObject.Find("__SYSTEM/OtherPrefab Spawn Pools");
-            if (spawnPoolGo == null)
-            {
-                Logger.Warning("  Could not find OtherPrefab Spawn Pools for DeadEnd placement.");
-                return;
-            }
+            var spawnPoolGo = SceneCache.FindByPath("/__SYSTEM/OtherPrefab Spawn Pools");
+            if (spawnPoolGo == null) return;
 
-            var components = spawnPoolGo.GetComponents<Component>();
-            foreach (var comp in components)
-            {
-                if (comp != null && comp.GetIl2CppType().Name == "SpawnPool")
-                {
-                    float rotY = direction * 90f + 180f;
-                    var rot = Quaternion.Euler(0, rotY, 0);
+            var pool = spawnPoolGo.GetComponent<SpawnPool>();
+            if (pool == null) return;
 
-                    try
-                    {
-                        var pool = comp.TryCast<Il2CppPathologicalGames.SpawnPool>();
-                        if (pool != null)
-                        {
-                            pool.Spawn("DeadEnd1", worldPos, rot);
-                            Logger.Msg($"  Spawned DeadEnd at {worldPos} rot={rotY}");
-                            return;
-                        }
-                    }
-                    catch (System.Exception ex)
-                    {
-                        Logger.Warning($"  DeadEnd spawn failed: {ex.Message}");
-                    }
-                }
+            float rotY = direction * 90f + 180f;
+            var rot = Quaternion.Euler(0f, rotY, 0f);
+            try
+            {
+                pool.Spawn("DeadEnd1", worldPos, rot);
             }
-            Logger.Warning($"  DeadEnd spawn failed: SpawnPool component not found");
+            catch (Exception ex)
+            {
+                Logger.Warning($"[RoomHelper] DeadEnd spawn failed: {ex.Message}");
+            }
         }
 
         public static void TriggerRoomBegin(GameObject roomGo)
         {
-            var fsm = roomGo.GetComponent<PlayMakerFSM>();
-            if (fsm != null)
-            {
-                fsm.SendEvent("Begin");
-                Logger.Msg($"  Triggered 'Begin' event for room: {roomGo.name}");
-            }
+            var fsm = FsmHelper.FindFsm(roomGo);
+            if (fsm != null) fsm.SendEvent("Begin");
         }
 
         public static bool GetOccupancy(bool[,] occupancy, int x, int z)

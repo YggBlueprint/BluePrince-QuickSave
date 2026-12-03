@@ -1,0 +1,29 @@
+{
+  "id": "QuickSave.VanillaDefaults",
+  "ownerMod": "YggBp-QuickSave",
+  "globalIgnorePaths": [
+    "_LIGHTING",
+    "_AUDIO",
+    "AUDIO",
+    "PARTICLES",
+    "Dust",
+    "Reflection Probe"
+  ],
+  "rooms": {
+    "PARLOR": {
+      "ignorePaths": [
+        "_CULLABLE/Dust"
+      ]
+    },
+    "PUMP ROOM": {
+      "postLoadEvents": [
+        { "path": "", "fsm": "FSM", "event": "Update" }
+      ]
+    },
+    "BOILER ROOM": {
+      "postLoadEvents": [
+        { "path": "", "fsm": "FSM", "event": "Update" }
+      ]
+    }
+  }
+}

@@ -7,7 +7,7 @@ using System;
 using System.Collections.Generic;
 
 
-namespace QuickSave.DebugUtils
+namespace YggBpQuickSave.DebugUtils
 {
     public static class FsmLoggingManager
     {
@@ -30,8 +30,10 @@ namespace QuickSave.DebugUtils
 
             _loggedFsms.Add(fsmToLog);
 
-            foreach (var state in fsmToLog.Fsm.States)
+            var states = fsmToLog.Fsm.States;
+            for (int s = 0; s < states.Length; s++)
             {
+                var state = states[s];
                 var originalActions = state.Actions;
                 int originalActionCount = originalActions.Length;
                 
@@ -66,9 +68,10 @@ namespace QuickSave.DebugUtils
 
             _loggedFsms.Remove(fsmToLog);
 
-            foreach (var state in fsmToLog.Fsm.States)
+            var states = fsmToLog.Fsm.States;
+            for (int s = 0; s < states.Length; s++)
             {
-                FsmHookManager.RemoveCallbacksFromFsmState(fsmToLog, state.Name);
+                FsmHookManager.RemoveCallbacksFromFsmState(fsmToLog, states[s].Name);
             }
             
             Logger.Msg($"[FsmLoggingManager] Disabled full logging for FSM '{fsmToLog.FsmName}' on GameObject '{fsmToLog.gameObject.name}'.");

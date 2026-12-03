@@ -1,0 +1,235 @@
+using System;
+using System.Collections.Generic;
+using Il2Cpp;
+using MelonLoader;
+using YggBpQuickSave.Api;
+using YggBpQuickSave.Schema;
+using YggBpQuickSave.Utils;
+using UnityEngine;
+
+namespace YggBpQuickSave.Engine
+{
+    public sealed class PlacedRoomRecord
+    {
+        public int InstanceId;
+        public GameObject GameObject;
+        public string Key;
+        public string Name;
+        public string EngineName;
+        public string PrefabName;
+        public int UpgradeLevelAtDraft;
+        public Column Column;
+        public Rank Rank;
+        public Rotation Rotation;
+        public bool IsOuterRoom;
+        public Vector3 ExactPosition;
+        public float ExactRotationY;
+        public int DraftOrderIndex;
+        public string OwnerModId;
+    }
+
+    /// <summary>
+    /// Tracks drafted rooms as they appear in __SYSTEM/Room Spawn Pools so QuickSave knows
+    /// each room's exact draft order, prefab variant, and upgrade level AT THE MOMENT IT WAS DRAFTED
+    /// (solving pre-upgrade vs. post-upgrade rooms on the same day).
+    /// Polls only childCount on a 0.35s throttle (O(1), zero allocations when unchanged).
+    /// </summary>
+    public static class DraftVariantTracker
+    {
+        private static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
+
+        public static readonly Vector3 OuterRoomAnchor = new Vector3(-33.7815f, -1.328f, 10.1183f);
+
+        private static readonly Dictionary<int, PlacedRoomRecord> _byInstanceId = new Dictionary<int, PlacedRoomRecord>();
+        private static readonly List<PlacedRoomRecord> _ordered = new List<PlacedRoomRecord>();
+        private static readonly Dictionary<string, int> _coordDuplicateCount = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static int _lastChildCount = -1;
+        private static float _nextScanAt;
+
+        public static float LastDraftTime { get; private set; }
+        public static bool SuppressTracking { get; set; }
+
+        public static IReadOnlyList<PlacedRoomRecord> OrderedRecords => _ordered;
+
+        public static void Reset()
+        {
+            _byInstanceId.Clear();
+            _ordered.Clear();
+            _coordDuplicateCount.Clear();
+            _lastChildCount = -1;
+            _nextScanAt = 0f;
+            LastDraftTime = 0f;
+            SuppressTracking = false;
+        }
+
+        public static void Tick()
+        {
+            if (SuppressTracking) return;
+            float now = Time.unscaledTime;
+            if (now < _nextScanAt) return;
+            _nextScanAt = now + 0.35f;
+
+            var container = SceneCache.RoomSpawnPoolsGo;
+            if (container == null) return;
+
+            int count = container.transform.childCount;
+            if (count == _lastChildCount) return;
+            _lastChildCount = count;
+
+            ScanContainer(container.transform, isLiveDraft: true);
+        }
+
+        public static void SyncNow(bool isLiveDraft = false)
+        {
+            var container = SceneCache.RoomSpawnPoolsGo;
+            if (container == null) return;
+            _lastChildCount = container.transform.childCount;
+            ScanContainer(container.transform, isLiveDraft);
+        }
+
+        public static void RegisterRestoredRoom(GameObject go, SavedRoomSnapshot saved)
+        {
+            if (go == null || saved == null) return;
+            int id = go.GetInstanceID();
+            var rec = new PlacedRoomRecord
+            {
+                InstanceId = id,
+                GameObject = go,
+                Key = saved.Key,
+                Name = saved.Name,
+                EngineName = saved.EngineName,
+                PrefabName = saved.PrefabName,
+                UpgradeLevelAtDraft = saved.UpgradeLevelAtDraft,
+                Column = saved.Column,
+                Rank = saved.Rank,
+                Rotation = saved.Rotation,
+                IsOuterRoom = saved.IsOuterRoom,
+                ExactPosition = saved.ExactPosition != null ? saved.ExactPosition.ToVector3() : (saved.IsOuterRoom ? OuterRoomAnchor : Vector3.zero),
+                ExactRotationY = saved.ExactRotationY ?? saved.Rotation.ToRotationY(),
+                DraftOrderIndex = saved.DraftOrderIndex,
+                OwnerModId = saved.OwnerModId
+            };
+            _byInstanceId[id] = rec;
+            _ordered.Add(rec);
+        }
+
+        private static void ScanContainer(Transform container, bool isLiveDraft)
+        {
+            int count = container.childCount;
+            for (int i = 0; i < count; i++)
+            {
+                var child = container.GetChild(i);
+                if (child == null || !child.gameObject.activeInHierarchy) continue;
+
+                // Ignore parked pooled rooms far off-grid
+                if (child.position.y < -200f) continue;
+
+                int id = child.gameObject.GetInstanceID();
+                if (_byInstanceId.ContainsKey(id)) continue;
+
+                bool isOuter = Vector3.Distance(child.position, OuterRoomAnchor) < 3.0f;
+                ManorPosition mp = isOuter ? default : ManorExtensions.FromWorldPosition(child.position);
+                if (!isOuter && !mp.IsValid) continue;
+
+                string rawName = child.name ?? string.Empty;
+                string cleanName = StripCloneSuffix(rawName);
+                string engineName = ResolveEngineName(cleanName);
+
+                var provider = QuickSaveApi.FindRoomProvider(engineName);
+                int upgradeLvl = provider != null
+                    ? provider.GetCurrentUpgradeLevel(engineName)
+                    : ReadVanillaUpgradeLevel(engineName);
+
+                string baseCoord = isOuter ? "OUTER" : mp.ToString();
+                _coordDuplicateCount.TryGetValue(baseCoord, out int dupIdx);
+                _coordDuplicateCount[baseCoord] = dupIdx + 1;
+                string key = isOuter ? "OUTER" : $"{baseCoord}#{dupIdx}";
+
+                var rec = new PlacedRoomRecord
+                {
+                    InstanceId = id,
+                    GameObject = child.gameObject,
+                    Key = key,
+                    Name = cleanName,
+                    EngineName = engineName,
+                    PrefabName = cleanName,
+                    UpgradeLevelAtDraft = upgradeLvl,
+                    Column = isOuter ? Column.Unspecified : mp.Column,
+                    Rank = isOuter ? Rank.Unspecified : mp.Rank,
+                    Rotation = ManorExtensions.ToRotation(child.eulerAngles.y),
+                    IsOuterRoom = isOuter,
+                    ExactPosition = child.position,
+                    ExactRotationY = child.eulerAngles.y,
+                    DraftOrderIndex = _ordered.Count,
+                    OwnerModId = provider?.OwnerModId
+                };
+
+                _byInstanceId[id] = rec;
+                _ordered.Add(rec);
+
+                if (isLiveDraft)
+                {
+                    LastDraftTime = Time.unscaledTime;
+                    SceneBaselineTracker.ScheduleRoomBaseline(rec);
+                }
+            }
+        }
+
+        public static string StripCloneSuffix(string rawName)
+        {
+            if (string.IsNullOrEmpty(rawName)) return string.Empty;
+            int idx = rawName.IndexOf("(Clone)", StringComparison.Ordinal);
+            return idx >= 0 ? rawName.Substring(0, idx).Trim() : rawName.Trim();
+        }
+
+        public static string ResolveEngineName(string cleanRoomName)
+        {
+            if (string.IsNullOrEmpty(cleanRoomName)) return string.Empty;
+            string upper = cleanRoomName.ToUpperInvariant();
+            var engines = SceneCache.RoomEnginesGo;
+            if (engines == null) return upper;
+
+            if (engines.transform.Find(upper) != null) return upper;
+
+            // Handle upgraded prefab names (e.g., "Breakfast Nook" -> engine "NOOK", "Funeral Parlor" -> "PARLOR")
+            for (int i = 0; i < engines.transform.childCount; i++)
+            {
+                var eng = engines.transform.GetChild(i);
+                var fsm = FsmHelper.FindFsm(eng.gameObject);
+                if (fsm == null) continue;
+
+                var rn = fsm.FsmVariables.FindFsmString("ROOM NAME")?.Value;
+                if (!string.IsNullOrEmpty(rn) && string.Equals(rn, cleanRoomName, StringComparison.OrdinalIgnoreCase))
+                    return eng.name;
+
+                var pref = fsm.FsmVariables.FindFsmGameObject("Room Prefab")?.Value;
+                if (pref != null && string.Equals(StripCloneSuffix(pref.name), cleanRoomName, StringComparison.OrdinalIgnoreCase))
+                    return eng.name;
+            }
+            return upper;
+        }
+
+        private static int ReadVanillaUpgradeLevel(string engineName)
+        {
+            var gpm = SceneCache.GlobalPersistentGo;
+            var fsm = FsmHelper.FindFsm(gpm);
+            if (fsm == null || string.IsNullOrEmpty(engineName)) return 0;
+
+            // Blue Prince naming pattern: "Upgrade Parlor", "Upgrade Billiard", "Upgrade Spare Room", etc.
+            var ints = fsm.FsmVariables.IntVariables;
+            if (ints == null) return 0;
+            for (int i = 0; i < ints.Length; i++)
+            {
+                var iv = ints[i];
+                if (iv == null || !iv.Name.StartsWith("Upgrade ", StringComparison.OrdinalIgnoreCase)) continue;
+                string suffix = iv.Name.Substring(8).Trim();
+                if (engineName.StartsWith(suffix, StringComparison.OrdinalIgnoreCase) ||
+                    suffix.Equals(engineName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return iv.Value;
+                }
+            }
+            return 0;
+        }
+    }
+}

@@ -1,179 +1,254 @@
-using UnityEngine;
-using MelonLoader;
-using Il2CppHutongGames.PlayMaker;
-using Il2CppHutongGames.PlayMaker.Actions;
-using Il2Cpp;
 using System;
 using System.Collections.Generic;
-using QuickSave.DebugUtils;
+using HarmonyLib;
+using Il2Cpp;
+using Il2CppHutongGames.PlayMaker;
+using Il2CppHutongGames.PlayMaker.Actions;
+using MelonLoader;
+using UnityEngine;
 
-namespace QuickSave
+namespace YggBpQuickSave
 {
+    /// <summary>
+    /// Zero-polling PlayMaker FSM state & event hook manager backed by Harmony patches on
+    /// Fsm.EnterState and Fsm.ProcessEvent (O(1) IntPtr dispatch, zero per-frame string lookups).
+    /// Retains legacy indexed-action callbacks (with cached FsmBool refs) solely for FsmLoggingManager.
+    /// </summary>
     public static class FsmHookManager
     {
         private static MelonLogger.Instance Logger => Melon<Core>.Instance.LoggerInstance;
 
+        private sealed class LegacyActionHook
+        {
+            public string EventId;
+            public FsmBool BoolRef;
+            public Action<string> Callback;
+        }
+
+        // Fast O(1) state-enter listeners keyed by Fsm.Pointer -> stateName -> callbacks
+        private static readonly Dictionary<IntPtr, Dictionary<string, List<Action<Fsm>>>> _stateEnterHooks
+            = new Dictionary<IntPtr, Dictionary<string, List<Action<Fsm>>>>();
+
+        // Fast O(1) event interceptors keyed by Fsm.Pointer -> eventName -> func (return false to swallow event)
+        private static readonly Dictionary<IntPtr, Dictionary<string, Func<Fsm, string, bool>>> _eventInterceptors
+            = new Dictionary<IntPtr, Dictionary<string, Func<Fsm, string, bool>>>();
+
+        // Optional global observer (e.g., for DraftVariantTracker / telemetry)
+        public static Action<Fsm, string> OnAnyEventProcessed;
+
+        // Legacy action-level callbacks (used only when FsmLoggingManager is explicitly turned on)
         private static GameObject _eventManagerGo;
         private static PlayMakerFSM _eventManagerFsm;
-        private static Dictionary<string, Action<string>> _callbacks = new Dictionary<string, Action<string>>();
+        private static readonly List<LegacyActionHook> _legacyHooks = new List<LegacyActionHook>();
 
         public static void OnSceneLoaded()
         {
-            // Clear existing callbacks when a new scene loads since GameObjects (and their FSMs) are destroyed.
-            _callbacks.Clear();
-            
-            _eventManagerGo = new GameObject("QuickSaveModEventManager");
-            _eventManagerFsm = _eventManagerGo.AddComponent<PlayMakerFSM>();
-            _eventManagerFsm.FsmName = "FsmHookEventManager";
+            _stateEnterHooks.Clear();
+            _eventInterceptors.Clear();
+            _legacyHooks.Clear();
+            _eventManagerGo = null;
+            _eventManagerFsm = null;
         }
 
         public static void OnSceneUnloaded()
         {
             if (_eventManagerGo != null)
             {
-                GameObject.Destroy(_eventManagerGo);
+                UnityEngine.Object.Destroy(_eventManagerGo);
                 _eventManagerGo = null;
                 _eventManagerFsm = null;
             }
-            _callbacks.Clear();
+            _stateEnterHooks.Clear();
+            _eventInterceptors.Clear();
+            _legacyHooks.Clear();
+        }
+
+        public static void OnStateEnter(PlayMakerFSM fsm, string stateName, Action<Fsm> callback)
+        {
+            if (fsm == null || fsm.Fsm == null || string.IsNullOrEmpty(stateName) || callback == null) return;
+            IntPtr ptr = fsm.Fsm.Pointer;
+            if (!_stateEnterHooks.TryGetValue(ptr, out var byState))
+            {
+                byState = new Dictionary<string, List<Action<Fsm>>>(StringComparer.Ordinal);
+                _stateEnterHooks[ptr] = byState;
+            }
+            if (!byState.TryGetValue(stateName, out var list))
+            {
+                list = new List<Action<Fsm>>(2);
+                byState[stateName] = list;
+            }
+            list.Add(callback);
+        }
+
+        public static void InterceptEvent(PlayMakerFSM fsm, string eventName, Func<Fsm, string, bool> handler)
+        {
+            if (fsm == null || fsm.Fsm == null || string.IsNullOrEmpty(eventName) || handler == null) return;
+            IntPtr ptr = fsm.Fsm.Pointer;
+            if (!_eventInterceptors.TryGetValue(ptr, out var byEv))
+            {
+                byEv = new Dictionary<string, Func<Fsm, string, bool>>(StringComparer.Ordinal);
+                _eventInterceptors[ptr] = byEv;
+            }
+            byEv[eventName] = handler;
+        }
+
+        internal static void DispatchStateEnter(Fsm fsm, FsmState state)
+        {
+            if (fsm == null || state == null || _stateEnterHooks.Count == 0) return;
+            if (!_stateEnterHooks.TryGetValue(fsm.Pointer, out var byState)) return;
+            string sName = state.Name;
+            if (string.IsNullOrEmpty(sName) || !byState.TryGetValue(sName, out var list)) return;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                try { list[i]?.Invoke(fsm); }
+                catch (Exception ex) { Logger.Error($"[FsmHookManager] OnStateEnter '{sName}' error: {ex}"); }
+            }
+        }
+
+        internal static bool DispatchProcessEvent(Fsm fsm, FsmEvent fsmEvent)
+        {
+            if (fsm == null || fsmEvent == null) return true;
+            string evName = fsmEvent.Name;
+            if (string.IsNullOrEmpty(evName)) return true;
+
+            if (OnAnyEventProcessed != null)
+            {
+                try { OnAnyEventProcessed(fsm, evName); }
+                catch { }
+            }
+
+            if (_eventInterceptors.Count == 0) return true;
+            if (!_eventInterceptors.TryGetValue(fsm.Pointer, out var byEv)) return true;
+            if (!byEv.TryGetValue(evName, out var handler)) return true;
+
+            try { return handler(fsm, evName); }
+            catch (Exception ex)
+            {
+                Logger.Error($"[FsmHookManager] Event interceptor '{evName}' error: {ex}");
+                return true;
+            }
+        }
+
+        // ---- Legacy action-index hook API (for FsmLoggingManager) ----
+
+        private static void EnsureLegacyManager()
+        {
+            if (_eventManagerFsm != null) return;
+            _eventManagerGo = new GameObject("QuickSaveModEventManager");
+            _eventManagerFsm = _eventManagerGo.AddComponent<PlayMakerFSM>();
+            _eventManagerFsm.FsmName = "FsmHookEventManager";
         }
 
         public static void AddCallbackToFsmState(PlayMakerFSM fsm, string stateName, int targetActionIndex, Action<string> callback)
         {
-            if (fsm == null)
-            {
-                Logger.Error($"[FsmHookManager] AddCallbackToFsmState: Cannot add callback, fsm is null.");
-                return;
-            }
-
+            if (fsm == null || fsm.Fsm == null) return;
             var state = fsm.Fsm.GetState(stateName);
-            if (state == null)
-            {
-                Logger.Error($"[FsmHookManager] AddCallbackToFsmState: State '{stateName}' not found on FSM '{fsm.FsmName}' (GameObject: {fsm.gameObject.name}).");
-                return;
-            }
+            if (state == null) return;
 
-            if (_eventManagerFsm == null)
-            {
-                Logger.Error($"[FsmHookManager] AddCallbackToFsmState: EventManager FSM is null. Was OnSceneLoaded called?");
-                return;
-            }
+            EnsureLegacyManager();
 
-            string eventId = $"{fsm.gameObject.name}_{fsm.FsmName}_{stateName}_{Guid.NewGuid().ToString("N")}";
-            _callbacks[eventId] = callback;
+            string eventId = $"{fsm.gameObject.name}_{fsm.FsmName}_{stateName}_{Guid.NewGuid():N}";
+            var fsmBool = new FsmBool(eventId) { Value = false };
 
-            // Create FsmBool variable in our EventManager
-            var fsmBool = new FsmBool(eventId);
-            fsmBool.Value = false;
-            
-            var vars = new List<FsmBool>(_eventManagerFsm.FsmVariables.BoolVariables);
+            var existingBools = _eventManagerFsm.FsmVariables.BoolVariables;
+            var vars = new List<FsmBool>(existingBools.Length + 1);
+            for (int i = 0; i < existingBools.Length; i++) vars.Add(existingBools[i]);
             vars.Add(fsmBool);
             _eventManagerFsm.FsmVariables.BoolVariables = vars.ToArray();
             _eventManagerFsm.FsmVariables.AddVariableLookup(fsmBool);
 
-            // Construct the action to set our event bool to true
-            var setBoolAction = new SetFsmBool();
-            setBoolAction.fsmName = "FsmHookEventManager";
-            setBoolAction.gameObject = new FsmOwnerDefault();
-            setBoolAction.gameObject.OwnerOption = OwnerDefaultOption.SpecifyGameObject;
-            setBoolAction.gameObject.GameObject = new FsmGameObject { Value = _eventManagerGo };
-            setBoolAction.variableName = new FsmString { Value = eventId };
-            setBoolAction.setValue = new FsmBool { Value = true };
-            setBoolAction.everyFrame = false;
-
-            // Insert into target action list
-            var actions = new List<FsmStateAction>(state.Actions);
-            if (targetActionIndex < 0 || targetActionIndex > actions.Count)
+            var setBoolAction = new SetFsmBool
             {
-                targetActionIndex = actions.Count; // Append if out of bounds
-            }
+                fsmName = "FsmHookEventManager",
+                gameObject = new FsmOwnerDefault
+                {
+                    OwnerOption = OwnerDefaultOption.SpecifyGameObject,
+                    GameObject = new FsmGameObject { Value = _eventManagerGo }
+                },
+                variableName = new FsmString { Value = eventId },
+                setValue = new FsmBool { Value = true },
+                everyFrame = false
+            };
+
+            var origActions = state.Actions;
+            var actions = new List<FsmStateAction>(origActions.Length + 1);
+            for (int i = 0; i < origActions.Length; i++) actions.Add(origActions[i]);
+            if (targetActionIndex < 0 || targetActionIndex > actions.Count) targetActionIndex = actions.Count;
             actions.Insert(targetActionIndex, setBoolAction);
             state.Actions = actions.ToArray();
 
-            Logger.Msg($"[FsmHookManager] Added callback for state '{stateName}' on '{fsm.gameObject.name}' with eventId '{eventId}'.");
+            _legacyHooks.Add(new LegacyActionHook
+            {
+                EventId = eventId,
+                BoolRef = fsmBool,
+                Callback = callback
+            });
         }
 
         public static void RemoveCallbacksFromFsmState(PlayMakerFSM fsm, string stateName)
         {
-            if (fsm == null)
-            {
-                Logger.Error($"[FsmHookManager] RemoveCallbacksFromFsmState: Cannot remove callback, fsm is null.");
-                return;
-            }
-
+            if (fsm == null || fsm.Fsm == null || _eventManagerFsm == null) return;
             var state = fsm.Fsm.GetState(stateName);
-            if (state == null)
-            {
-                Logger.Error($"[FsmHookManager] RemoveCallbacksFromFsmState: State '{stateName}' not found on FSM '{fsm.FsmName}' (GameObject: {fsm.gameObject.name}).");
-                return;
-            }
+            if (state == null) return;
 
-            if (_eventManagerFsm == null)
-            {
-                Logger.Error($"[FsmHookManager] RemoveCallbacksFromFsmState: EventManager FSM is null. Was OnSceneLoaded called?");
-                return;
-            }
+            var origActions = state.Actions;
+            var newActions = new List<FsmStateAction>(origActions.Length);
+            bool changed = false;
 
-            var newActions = new List<FsmStateAction>();
-            var vars = new List<FsmBool>(_eventManagerFsm.FsmVariables.BoolVariables);
-            bool actionsChanged = false;
-
-            foreach (var action in state.Actions)
+            for (int i = 0; i < origActions.Length; i++)
             {
-                var setBool = action.TryCast<SetFsmBool>();
+                var action = origActions[i];
+                var setBool = action?.TryCast<SetFsmBool>();
                 if (setBool != null && setBool.fsmName != null && setBool.fsmName.Value == "FsmHookEventManager")
                 {
-                    string eventId = setBool.variableName.Value;
-                    
-                    // Remove from callbacks dictionary
-                    _callbacks.Remove(eventId);
-
-                    // Remove from EventManager FSM BoolVariables
-                    vars.RemoveAll(v => v.Name == eventId);
-
-                    actionsChanged = true;
-                    continue; // Skip adding to newActions list to effectively remove it
+                    string eid = setBool.variableName?.Value;
+                    for (int j = _legacyHooks.Count - 1; j >= 0; j--)
+                        if (_legacyHooks[j].EventId == eid) _legacyHooks.RemoveAt(j);
+                    changed = true;
+                    continue;
                 }
                 newActions.Add(action);
             }
 
-            if (actionsChanged)
-            {
-                state.Actions = newActions.ToArray();
-                _eventManagerFsm.FsmVariables.BoolVariables = vars.ToArray();
-                Logger.Msg($"[FsmHookManager] Removed callback(s) for state '{stateName}' on '{fsm.gameObject.name}'.");
-            }
+            if (changed) state.Actions = newActions.ToArray();
         }
 
         public static void OnUpdate()
         {
-            if (_eventManagerFsm == null) {
-                Logger.Error("[FsmHookManager] EventManager FSM is null. Was OnSceneLoaded called?");
-                return;
-            }
+            // Zero work during normal gameplay when FsmLoggingManager is inactive
+            if (_legacyHooks.Count == 0) return;
 
-            foreach (var kvp in _callbacks)
+            for (int i = 0; i < _legacyHooks.Count; i++)
             {
-                string eventId = kvp.Key;
-                Action<string> callback = kvp.Value;
-
-                var fsmBool = _eventManagerFsm.FsmVariables.GetFsmBool(eventId);
-                if (fsmBool != null && fsmBool.Value)
+                var h = _legacyHooks[i];
+                if (h.BoolRef != null && h.BoolRef.Value)
                 {
-                    // Reset to false before triggering to prevent infinite loops if callback does something weird
-                    fsmBool.Value = false;
-                    try
-                    {
-                        callback?.Invoke(eventId);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Error($"[FsmHookManager] Exception in callback for event '{eventId}': {ex}");
-                    }
-                } else if (fsmBool == null) {
-                    Logger.Error($"[FsmHookManager] FSM variable '{eventId}' not found.");
+                    h.BoolRef.Value = false;
+                    try { h.Callback?.Invoke(h.EventId); }
+                    catch (Exception ex) { Logger.Error($"[FsmHookManager] Legacy callback '{h.EventId}' error: {ex}"); }
                 }
             }
+        }
+    }
+
+    [HarmonyPatch(typeof(Fsm), nameof(Fsm.EnterState))]
+    internal static class FsmEnterStatePatch
+    {
+        private static void Postfix(Fsm __instance, FsmState state)
+        {
+            try { FsmHookManager.DispatchStateEnter(__instance, state); }
+            catch { }
+        }
+    }
+
+    [HarmonyPatch(typeof(Fsm), nameof(Fsm.ProcessEvent))]
+    internal static class FsmProcessEventPatch
+    {
+        private static bool Prefix(Fsm __instance, FsmEvent fsmEvent)
+        {
+            try { return FsmHookManager.DispatchProcessEvent(__instance, fsmEvent); }
+            catch { return true; }
         }
     }
 }

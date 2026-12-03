@@ -1,0 +1,697 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using YggBpQuickSave.Api;
+using YggBpQuickSave.Engine;
+using YggBpQuickSave.Schema;
+using YggBpQuickSave.UI;
+using YggBpQuickSave.Utils;
+
+namespace YggBpQuickSave.Tests
+{
+    internal static class Program
+    {
+        private static int _passed;
+        private static int _failed;
+
+        private static void Assert(bool cond, string name)
+        {
+            if (cond)
+            {
+                _passed++;
+                Console.WriteLine($"  [PASS] {name}");
+            }
+            else
+            {
+                _failed++;
+                Console.Error.WriteLine($"  [FAIL] {name}");
+            }
+        }
+
+        public static int Main()
+        {
+            Console.WriteLine("=== QuickSave v2 Unit & Contract Tests ===");
+
+            TestSchemaRoundTripAndBase64Array();
+            TestManorGridAndRotationMath();
+            TestDoorWorldDirectionsAll16Cases();
+            TestVanillaDefaultsRuleManifest();
+            TestCorruptJsonAndHeaderValidation();
+            TestSideFilePathValidation();
+            TestMinimumDayEligibility();
+            TestWorldStreamingSnapshotRoundTrip();
+            TestInventoryIconsRoundTripAndLegacyCompat();
+            TestCodecPlainEncryptedAndTamperDetection();
+            TestContinueArrowLayoutExpansion();
+            TestCullerRestorePolicy();
+            TestExplorationUiPolicy();
+
+            Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
+            return _failed == 0 ? 0 : 1;
+        }
+
+        private static void TestSchemaRoundTripAndBase64Array()
+        {
+            // Simulate Global Persitent Manager.DATA[16384] Base64 round-trip
+            var rawInts = new int[16384];
+            var rawBytes = new byte[rawInts.Length * 4];
+            for (int i = 0; i < rawInts.Length; i++)
+            {
+                rawInts[i] = (i * 1103515245) ^ 12345;
+                Buffer.BlockCopy(BitConverter.GetBytes(rawInts[i]), 0, rawBytes, i * 4, 4);
+            }
+
+            var doc = new QuickSaveDocument
+            {
+                FormatVersion = QuickSaveDocument.CurrentFormatVersion,
+                Header = new SaveHeader
+                {
+                    ProfileSlot = 2,
+                    CurrentDay = 42,
+                    SavedUtc = "2026-11-29T15:00:00Z",
+                    GameVersion = "1.6.1",
+                    RequiredRoomMods = new List<string> { "ExampleRoomMod" },
+                    ActiveMods = new Dictionary<string, string>
+                    {
+                        ["YggBp-QuickSave"] = "0.9.0",
+                        ["ExampleRoomMod"] = "0.1.0"
+                    }
+                },
+                Layout = new LayoutSnapshot
+                {
+                    OuterRoom = new SavedRoomSnapshot
+                    {
+                        Key = "OUTER",
+                        Name = "Shrine",
+                        EngineName = "SHRINE",
+                        PrefabName = "Shrine",
+                        IsOuterRoom = true,
+                        Rotation = Rotation.Rotate180,
+                        DraftOrderIndex = 2
+                    },
+                    Rooms = new List<SavedRoomSnapshot>
+                    {
+                        new SavedRoomSnapshot
+                        {
+                            Key = "C2#0",
+                            Name = "Parlor",
+                            EngineName = "PARLOR",
+                            PrefabName = "Parlor",
+                            UpgradeLevelAtDraft = 0, // Drafted pre-upgrade!
+                            Column = Column.C,
+                            Rank = Rank.R2,
+                            Rotation = Rotation.Rotate90,
+                            DraftOrderIndex = 0
+                        },
+                        new SavedRoomSnapshot
+                        {
+                            Key = "D2#0",
+                            Name = "Example Custom Room",
+                            EngineName = "EXAMPLE CUSTOM ROOM",
+                            PrefabName = "MOD EXAMPLE CUSTOM ROOM",
+                            UpgradeLevelAtDraft = 1,
+                            Column = Column.D,
+                            Rank = Rank.R2,
+                            Rotation = Rotation.Rotate270,
+                            DraftOrderIndex = 1,
+                            OwnerModId = "ExampleRoomMod",
+                            ModRoomStateJson = "{\"alreadyEntered\":true}"
+                        }
+                    }
+                },
+                Inventory = new InventorySnapshot
+                {
+                    Steps = 37,
+                    Keys = 4,
+                    Gems = 6,
+                    Gold = 128,
+                    Dice = 2,
+                    Stars = 19,
+                    PickedUpItems = new List<string> { "SHOVEL", "METAL DETECTOR", "KEYCARD" }
+                },
+                SystemFsms = new Dictionary<string, FsmObjectSnapshot>
+                {
+                    ["/Global Persitent Manager"] = new FsmObjectSnapshot
+                    {
+                        Path = "/Global Persitent Manager",
+                        Fsms = new List<FsmComponentSnapshot>
+                        {
+                            new FsmComponentSnapshot
+                            {
+                                FsmName = "FSM",
+                                ActiveState = "Load complete 2",
+                                Variables = new Dictionary<string, FsmVarDto>
+                                {
+                                    ["Apple Orchard Open"] = new FsmVarDto { T = "bool", B = true },
+                                    ["Upgrade Parlor"] = new FsmVarDto { T = "int", I = 3 },
+                                    ["Reservoir Level"] = new FsmVarDto { T = "int", I = 6 },
+                                    ["DATA"] = new FsmVarDto { T = "intArrayB64", ElemType = "Int", B64 = Convert.ToBase64String(rawBytes) }
+                                }
+                            }
+                        }
+                    }
+                },
+                SideFiles = new Dictionary<string, SideFileSnapshot>
+                {
+                    ["UserData/ExampleRoomMod/saves/slot2/upgrades.txt"] = new SideFileSnapshot
+                    {
+                        OwnerModId = "ExampleRoomMod",
+                        RelativePath = "UserData/ExampleRoomMod/saves/slot2/upgrades.txt",
+                        Existed = true,
+                        ContentBase64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("EXAMPLE CUSTOM ROOM=1\n"))
+                    }
+                }
+            };
+
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            Assert(json.Length < 120_000, $"Compact JSON size with 16384-int DATA ({json.Length / 1024} KB < 120 KB)");
+
+            var parsed = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+            Assert(parsed != null && parsed.FormatVersion == QuickSaveDocument.CurrentFormatVersion, "FormatVersion preserved");
+            Assert(parsed.Header.ProfileSlot == 2 && parsed.Header.CurrentDay == 42, "Header slot/day preserved");
+            Assert(parsed.Header.RequiredRoomMods.Count == 1 && parsed.Header.RequiredRoomMods[0] == "ExampleRoomMod", "RequiredRoomMods preserved");
+            Assert(parsed.Layout.OuterRoom?.EngineName == "SHRINE", "OuterRoom preserved");
+            Assert(parsed.Layout.Rooms.Count == 2 && parsed.Layout.Rooms[0].UpgradeLevelAtDraft == 0, "Pre-upgrade room variant preserved");
+            Assert(parsed.Layout.Rooms[1].OwnerModId == "ExampleRoomMod", "Custom room OwnerModId preserved");
+
+            // Decode Base64 DATA array and verify exact bit parity across all 16,384 ints
+            var b64 = parsed.SystemFsms["/Global Persitent Manager"].Fsms[0].Variables["DATA"].B64;
+            byte[] decodedBytes = Convert.FromBase64String(b64);
+            bool allMatch = decodedBytes.Length == rawBytes.Length;
+            for (int i = 0; i < rawInts.Length && allMatch; i++)
+            {
+                if (BitConverter.ToInt32(decodedBytes, i * 4) != rawInts[i]) allMatch = false;
+            }
+            Assert(allMatch, "16,384-int DATA Base64 bit-exact round-trip");
+
+            string decodedUpgradeFile = System.Text.Encoding.UTF8.GetString(
+                Convert.FromBase64String(parsed.SideFiles["UserData/ExampleRoomMod/saves/slot2/upgrades.txt"].ContentBase64));
+            Assert(decodedUpgradeFile == "EXAMPLE CUSTOM ROOM=1\n", "SideFileSnapshot UTF-8/Base64 round-trip");
+        }
+
+        private static void TestManorGridAndRotationMath()
+        {
+            var a1 = new ManorPosition(Rank.R1, Column.A);
+            var c1 = new ManorPosition(Rank.R1, Column.C);
+            var e9 = new ManorPosition(Rank.R9, Column.E);
+
+            Assert(a1.IsValid && a1.TileIndex == 1 && a1.ToString() == "A1", "A1 tile index = 1");
+            Assert(c1.IsValid && c1.TileIndex == 3 && c1.ToString() == "C1", "C1 (Entrance Hall) tile index = 3");
+            Assert(e9.IsValid && e9.TileIndex == 45 && e9.ToString() == "E9", "E9 tile index = 45");
+            Assert(ManorExtensions.ToColumn(-1) == Column.Unspecified && ManorExtensions.ToColumn(5) == Column.Unspecified, "Out-of-bounds Column -> Unspecified");
+            Assert(ManorExtensions.ToRank(-1) == Rank.Unspecified && ManorExtensions.ToRank(9) == Rank.Unspecified, "Out-of-bounds Rank -> Unspecified");
+
+            Assert(ManorExtensions.ToRotation(0f) == Rotation.Rotate0, "0 deg -> Rotate0");
+            Assert(ManorExtensions.ToRotation(90f) == Rotation.Rotate90, "90 deg -> Rotate90");
+            Assert(ManorExtensions.ToRotation(180f) == Rotation.Rotate180, "180 deg -> Rotate180");
+            Assert(ManorExtensions.ToRotation(270f) == Rotation.Rotate270, "270 deg -> Rotate270");
+            Assert(ManorExtensions.ToRotation(-90f) == Rotation.Rotate270, "-90 deg -> Rotate270");
+            Assert(ManorExtensions.ToRotation(450f) == Rotation.Rotate90, "450 deg -> Rotate90");
+        }
+
+        private static void TestDoorWorldDirectionsAll16Cases()
+        {
+            string[] doorNames = { "N Door", "E Door", "S Door", "W Door" };
+            bool allOk = true;
+            for (int baseDir = 0; baseDir < 4; baseDir++)
+            {
+                for (int rotSteps = 0; rotSteps < 4; rotSteps++)
+                {
+                    int expected = (baseDir + rotSteps) % 4;
+                    int? actual = RoomHelper.GetDoorWorldDir(doorNames[baseDir], rotSteps * 90f);
+                    if (!actual.HasValue || actual.Value != expected) allOk = false;
+                }
+            }
+            Assert(allOk, "All 16 door-name x rotation world-direction mappings");
+
+            Assert(RoomHelper.DirectionToDelta(0) == (0, 1), "North delta = (0, +1)");
+            Assert(RoomHelper.DirectionToDelta(1) == (1, 0), "East delta = (+1, 0)");
+            Assert(RoomHelper.DirectionToDelta(2) == (0, -1), "South delta = (0, -1)");
+            Assert(RoomHelper.DirectionToDelta(3) == (-1, 0), "West delta = (-1, 0)");
+        }
+
+        private static void TestVanillaDefaultsRuleManifest()
+        {
+            string path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "rules", "vanilla_defaults.json"));
+            Assert(File.Exists(path), $"vanilla_defaults.json exists at {path}");
+            string json = File.ReadAllText(path);
+            var manifest = JsonSerializer.Deserialize<QuickSaveRuleManifest>(json, QuickSaveJson.Options);
+            Assert(manifest != null && manifest.Id == "QuickSave.VanillaDefaults", "Manifest Id parsed");
+            Assert(manifest.GlobalIgnorePaths.Count >= 5, "GlobalIgnorePaths parsed");
+            Assert(manifest.Rooms.ContainsKey("PARLOR") && manifest.Rooms.ContainsKey("PUMP ROOM") && manifest.Rooms.ContainsKey("BOILER ROOM"), "Vanilla room rules parsed");
+            Assert(manifest.Rooms["PUMP ROOM"].PostLoadEvents.Count == 1 && manifest.Rooms["PUMP ROOM"].PostLoadEvents[0].Event == "Update", "PostLoadEvents parsed");
+        }
+
+        private static void TestCorruptJsonAndHeaderValidation()
+        {
+            bool threw = false;
+            try
+            {
+                JsonSerializer.Deserialize<QuickSaveDocument>("{ broken json :::", QuickSaveJson.Options);
+            }
+            catch (JsonException)
+            {
+                threw = true;
+            }
+            Assert(threw, "Corrupt JSON throws JsonException cleanly for quarantine path");
+        }
+
+        private static void TestSideFilePathValidation()
+        {
+            string gameRoot = Path.Combine(Path.GetTempPath(), "QuickSavePathTest");
+            string userData = Path.Combine(gameRoot, "UserData");
+
+            Assert(SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "UserData/ExampleMod/slot1/state.json", out _),
+                "SideFileSnapshotter allows relative UserData file");
+            Assert(!SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "C:\\Windows\\win.ini", out _),
+                "SideFileSnapshotter rejects rooted Windows path");
+            Assert(!SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "/etc/passwd", out _),
+                "SideFileSnapshotter rejects rooted POSIX path");
+            Assert(!SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "UserData/../Mods/Evil.dll", out _),
+                "SideFileSnapshotter rejects traversal out of UserData");
+            Assert(!SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "UserDataEvil/file.txt", out _),
+                "SideFileSnapshotter rejects sibling prefix directory");
+            Assert(!SideFileSnapshotter.TryResolveSafePath(gameRoot, userData, "UserData/ExampleMod/payload.dll", out _),
+                "SideFileSnapshotter rejects .dll extension inside UserData");
+        }
+
+        private static void TestMinimumDayEligibility()
+        {
+            Assert(SafetyGuard.MinimumQuickSaveDay == 2, "MinimumQuickSaveDay is Day 2");
+            Assert(!SafetyGuard.IsDayEligible(-1), "Negative day is ineligible");
+            Assert(!SafetyGuard.IsDayEligible(0), "Day 0 (empty slot) is ineligible");
+            Assert(!SafetyGuard.IsDayEligible(1), "Day 1 is ineligible");
+            Assert(SafetyGuard.IsDayEligible(2), "Day 2 is eligible");
+            Assert(SafetyGuard.IsDayEligible(45), "Day 45 is eligible");
+        }
+
+        private static void TestWorldStreamingSnapshotRoundTrip()
+        {
+            var doc = new QuickSaveDocument
+            {
+                FormatVersion = QuickSaveDocument.CurrentFormatVersion,
+                Header = new SaveHeader { ProfileSlot = 1, CurrentDay = 5 },
+                WorldStreaming = new WorldStreamingSnapshot
+                {
+                    GridState = 0,
+                    IsPlayerOutside = true,
+                    LoadedEnvironmentParts = new List<string>
+                    {
+                        "/TERRAIN/EAST SECTOR/_APPLE ORCHARD",
+                        "/UNDERGROUND/Candle Room/_CULLABLE - candle room"
+                    },
+                    ActiveAddressablesTriggers = new List<int> { 16, 7 },
+                    WorldCullers = new List<CullerStateSnapshot>
+                    {
+                        new CullerStateSnapshot { Path = "/TERRAIN/EAST SECTOR", ComponentIndex = 0, CullingType = 0, IsDrawing = true, Enabled = true },
+                        new CullerStateSnapshot { Path = "/UNDERGROUND/Reservoir", ComponentIndex = 1, CullingType = 1, IsDrawing = false, Enabled = true }
+                    },
+                    VisibilityDiffsByRoot = new Dictionary<string, Dictionary<string, bool>>
+                    {
+                        ["/TERRAIN"] = new Dictionary<string, bool>
+                        {
+                            ["EAST SECTOR/_APPLE ORCHARD/Back Orchard (cull)"] = true,
+                            ["DRIVE SECTOR/ALWAYS ON/ONLY FROM HOUSE"] = false
+                        }
+                    },
+                    WorldTransformDiffs = new List<WorldTransformDiff>
+                    {
+                        new WorldTransformDiff
+                        {
+                            Path = "/UNDERGROUND/Candle Room",
+                            LocalPosition = new Vec3Dto { X = -16f, Y = -9f, Z = 10f }
+                        }
+                    },
+                    SplineControllers = new List<SplineControllerSnapshot>
+                    {
+                        new SplineControllerSnapshot
+                        {
+                            Path = "/UNDERGROUND/Basement/_CULLABLE - basement/_GAMEPLAY/Pullers and Lifters/PULLER A - FIRST/PULLER OBJECT",
+                            Position = 0.725f,
+                            Direction = 1,
+                            Enabled = true
+                        }
+                    }
+                }
+            };
+
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            var parsed = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+
+            Assert(parsed?.WorldStreaming != null, "WorldStreamingSnapshot deserialized");
+            Assert(parsed.WorldStreaming.IsPlayerOutside, "IsPlayerOutside preserved");
+            Assert(parsed.WorldStreaming.LoadedEnvironmentParts.Count == 2 &&
+                   parsed.WorldStreaming.LoadedEnvironmentParts[0] == "/TERRAIN/EAST SECTOR/_APPLE ORCHARD",
+                "LoadedEnvironmentParts preserved");
+            Assert(parsed.WorldStreaming.ActiveAddressablesTriggers.Count == 2 &&
+                   parsed.WorldStreaming.ActiveAddressablesTriggers[0] == 16,
+                "ActiveAddressablesTriggers preserved");
+            Assert(parsed.WorldStreaming.WorldCullers.Count == 2 &&
+                   parsed.WorldStreaming.WorldCullers[0].IsDrawing &&
+                   parsed.WorldStreaming.WorldCullers[1].ComponentIndex == 1 &&
+                   !parsed.WorldStreaming.WorldCullers[1].IsDrawing,
+                "WorldCullers multi-component index and state preserved");
+            Assert(parsed.WorldStreaming.VisibilityDiffsByRoot.TryGetValue("/TERRAIN", out var diffs) &&
+                   diffs["EAST SECTOR/_APPLE ORCHARD/Back Orchard (cull)"] &&
+                   !diffs["DRIVE SECTOR/ALWAYS ON/ONLY FROM HOUSE"],
+                "VisibilityDiffsByRoot preserved");
+            Assert(parsed.WorldStreaming.WorldTransformDiffs.Count == 1 &&
+                   parsed.WorldStreaming.WorldTransformDiffs[0].Path == "/UNDERGROUND/Candle Room" &&
+                   Math.Abs(parsed.WorldStreaming.WorldTransformDiffs[0].LocalPosition.X - (-16f)) < 1e-4f,
+                "WorldTransformDiffs preserved");
+            Assert(parsed.WorldStreaming.SplineControllers.Count == 1 &&
+                   Math.Abs(parsed.WorldStreaming.SplineControllers[0].Position - 0.725f) < 1e-4f &&
+                   parsed.WorldStreaming.SplineControllers[0].Direction == 1,
+                "SplineControllers preserved");
+        }
+
+        private static void TestInventoryIconsRoundTripAndLegacyCompat()
+        {
+            // New save format: InventoryIcons captured explicitly alongside PickedUpItems
+            var doc = new QuickSaveDocument
+            {
+                FormatVersion = QuickSaveDocument.CurrentFormatVersion,
+                Header = new SaveHeader { ProfileSlot = 1, CurrentDay = 7 },
+                Inventory = new InventorySnapshot
+                {
+                    PickedUpItems = new List<string> { "SLEDGE HAMMER", "EMERALD BRACELET" },
+                    InventoryIcons = new List<string> { "Sledge Hammer Icon", "Emerald Bracelet Icon" }
+                }
+            };
+
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            var parsed = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+            Assert(parsed?.Inventory?.InventoryIcons != null &&
+                   parsed.Inventory.InventoryIcons.Count == 2 &&
+                   parsed.Inventory.InventoryIcons[0] == "Sledge Hammer Icon" &&
+                   parsed.Inventory.InventoryIcons[1] == "Emerald Bracelet Icon",
+                "InventoryIcons round-trips exact Blueprint icon names");
+
+            // Legacy save format (no inventoryIcons property): deserializes as null so Restore derives icons from PickedUpItems
+            string legacyJson = "{\"formatVersion\":2,\"header\":{\"profileSlot\":1,\"currentDay\":7},\"inventory\":{\"pickedUpItems\":[\"SLEDGE HAMMER\",\"EMERALD BRACELET\"]}}";
+            var legacy = JsonSerializer.Deserialize<QuickSaveDocument>(legacyJson, QuickSaveJson.Options);
+            Assert(legacy?.Inventory != null &&
+                   legacy.Inventory.InventoryIcons == null &&
+                   legacy.Inventory.PickedUpItems.Count == 2 &&
+                   legacy.Inventory.PickedUpItems[1] == "EMERALD BRACELET",
+                "Legacy QuickSave JSON without inventoryIcons deserializes InventoryIcons as null for fallback derivation");
+        }
+
+        private static bool ContainsAscii(byte[] haystack, string needle)
+        {
+            byte[] pat = System.Text.Encoding.UTF8.GetBytes(needle);
+            if (pat.Length == 0 || pat.Length > haystack.Length) return false;
+            for (int i = 0; i <= haystack.Length - pat.Length; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < pat.Length; j++)
+                {
+                    if (haystack[i + j] != pat[j]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        private static void TestCodecPlainEncryptedAndTamperDetection()
+        {
+            var doc = new QuickSaveDocument
+            {
+                FormatVersion = QuickSaveDocument.CurrentFormatVersion,
+                Header = new SaveHeader
+                {
+                    ProfileSlot = 3,
+                    CurrentDay = 19,
+                    SavedUtc = "2026-12-03T15:00:00Z",
+                    GameVersion = "1.6.1"
+                },
+                Layout = new LayoutSnapshot
+                {
+                    Rooms = new List<SavedRoomSnapshot>
+                    {
+                        new SavedRoomSnapshot
+                        {
+                            Key = "C9#0",
+                            Name = "Room 46",
+                            EngineName = "ROOM 46",
+                            PrefabName = "Room 46",
+                            Column = Column.C,
+                            Rank = Rank.R9,
+                            Rotation = Rotation.Rotate0
+                        }
+                    }
+                },
+                Inventory = new InventorySnapshot
+                {
+                    Steps = 44,
+                    Keys = 3,
+                    Gems = 8,
+                    Gold = 210,
+                    PickedUpItems = new List<string> { "SANCTUM KEY", "BASEMENT KEY", "SILVER KEY" }
+                }
+            };
+
+            // 1. Build-configuration default matches Debug (plain) vs Release (encrypted)
+#if DEBUG
+            Assert(!QuickSaveCodec.UseEncryptedFormatByDefault, "Debug build defaults to human-readable JSON");
+            byte[] defaultBytes = QuickSaveCodec.Serialize(doc);
+            Assert(!QuickSaveCodec.IsEncrypted(defaultBytes), "Debug default Serialize outputs plain JSON");
+#else
+            Assert(QuickSaveCodec.UseEncryptedFormatByDefault, "Release build defaults to obfuscated/encrypted format");
+            byte[] defaultBytes = QuickSaveCodec.Serialize(doc);
+            Assert(QuickSaveCodec.IsEncrypted(defaultBytes), "Release default Serialize outputs BPQS envelope");
+#endif
+
+            // 2. Plain JSON mode: human-readable & round-trips cleanly
+            byte[] plainBytes = QuickSaveCodec.Serialize(doc, encrypt: false);
+            string plainText = System.Text.Encoding.UTF8.GetString(plainBytes);
+            Assert(!QuickSaveCodec.IsEncrypted(plainBytes) &&
+                   plainText.TrimStart().StartsWith("{") &&
+                   plainText.Contains("\n") &&
+                   plainText.Contains("ROOM 46"),
+                "Plain mode produces indented human-readable JSON");
+
+            var fromPlain = QuickSaveCodec.Deserialize(plainBytes, out bool plainWasEnc);
+            Assert(!plainWasEnc &&
+                   fromPlain?.Header?.CurrentDay == 19 &&
+                   fromPlain.Layout.Rooms.Count == 1 &&
+                   fromPlain.Layout.Rooms[0].EngineName == "ROOM 46" &&
+                   fromPlain.Inventory.PickedUpItems.Count == 3,
+                "Plain JSON deserializes cleanly via QuickSaveCodec");
+
+            // 3. Encrypted mode: opaque, randomized IV, no plaintext leaks, round-trips cleanly
+            byte[] encBytes1 = QuickSaveCodec.Serialize(doc, encrypt: true);
+            byte[] encBytes2 = QuickSaveCodec.Serialize(doc, encrypt: true);
+            Assert(QuickSaveCodec.IsEncrypted(encBytes1), "Encrypted output starts with BPQS magic header");
+            Assert(!ContainsAscii(encBytes1, "ROOM 46") &&
+                   !ContainsAscii(encBytes1, "SANCTUM KEY") &&
+                   !ContainsAscii(encBytes1, "formatVersion") &&
+                   !ContainsAscii(encBytes1, "header"),
+                "Encrypted output leaks no spoiler strings or JSON field names");
+            Assert(encBytes1.Length == encBytes2.Length && !encBytes1.AsSpan().SequenceEqual(encBytes2),
+                "Encrypted output uses random IV (non-deterministic ciphertext)");
+            Assert(encBytes1.Length < plainBytes.Length,
+                $"Encrypted+compressed output ({encBytes1.Length} B) is smaller than indented JSON ({plainBytes.Length} B)");
+
+            var fromEnc = QuickSaveCodec.Deserialize(encBytes1, out bool encWasEnc);
+            Assert(encWasEnc &&
+                   fromEnc?.Header?.ProfileSlot == 3 &&
+                   fromEnc.Header.CurrentDay == 19 &&
+                   fromEnc.Layout.Rooms.Count == 1 &&
+                   fromEnc.Layout.Rooms[0].EngineName == "ROOM 46" &&
+                   fromEnc.Inventory.Gold == 210 &&
+                   fromEnc.Inventory.PickedUpItems[0] == "SANCTUM KEY",
+                "Encrypted BPQS envelope deserializes bit-for-bit via QuickSaveCodec");
+
+            // 4. File I/O cross-format & UTF-8 BOM compatibility
+            string tempDir = Path.Combine(Path.GetTempPath(), "QuickSaveCodecTest_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string slotPath = Path.Combine(tempDir, "slot3.json");
+
+                QuickSaveCodec.WriteFileAtomic(slotPath, doc, encrypt: false);
+                var readPlain = QuickSaveCodec.ReadFile(slotPath, out _, out bool fileWasEnc1);
+                Assert(!fileWasEnc1 && readPlain?.Header?.CurrentDay == 19 && !File.Exists(slotPath + ".tmp"),
+                    "WriteFileAtomic(plain) -> ReadFile succeeds without leftover .tmp");
+
+                QuickSaveCodec.WriteFileAtomic(slotPath, doc, encrypt: true);
+                var readEnc = QuickSaveCodec.ReadFile(slotPath, out _, out bool fileWasEnc2);
+                Assert(fileWasEnc2 && readEnc?.Header?.CurrentDay == 19 && !File.Exists(slotPath + ".tmp"),
+                    "WriteFileAtomic(encrypted) overwrites slot cleanly and ReadFile auto-detects");
+
+                // Plain JSON with UTF-8 BOM (e.g., hand-edited in Notepad)
+                byte[] bomBytes = new byte[3 + plainBytes.Length];
+                bomBytes[0] = 0xEF; bomBytes[1] = 0xBB; bomBytes[2] = 0xBF;
+                Buffer.BlockCopy(plainBytes, 0, bomBytes, 3, plainBytes.Length);
+                File.WriteAllBytes(slotPath, bomBytes);
+                var readBom = QuickSaveCodec.ReadFile(slotPath, out _, out bool bomWasEnc);
+                Assert(!bomWasEnc && readBom?.Header?.CurrentDay == 19,
+                    "ReadFile handles plain JSON with UTF-8 BOM");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+
+            // 5. Tamper, truncation, version mismatch, and empty-file rejection
+            static bool ExpectThrows<TEx>(Action action) where TEx : Exception
+            {
+                try { action(); return false; }
+                catch (TEx) { return true; }
+            }
+
+            byte[] tamperedCipher = (byte[])encBytes1.Clone();
+            tamperedCipher[25] ^= 0x01;
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(tamperedCipher)),
+                "Flipped ciphertext bit fails HMAC integrity check");
+
+            byte[] tamperedIv = (byte[])encBytes1.Clone();
+            tamperedIv[6] ^= 0x80;
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(tamperedIv)),
+                "Flipped IV bit fails HMAC integrity check");
+
+            byte[] tamperedMac = (byte[])encBytes1.Clone();
+            tamperedMac[tamperedMac.Length - 1] ^= 0x01;
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(tamperedMac)),
+                "Flipped HMAC bit fails integrity check");
+
+            byte[] truncated = new byte[40];
+            Buffer.BlockCopy(encBytes1, 0, truncated, 0, truncated.Length);
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(truncated)),
+                "Truncated BPQS envelope rejected cleanly");
+
+            byte[] badVersion = (byte[])encBytes1.Clone();
+            badVersion[4] = 99;
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(badVersion)),
+                "Unsupported BPQS envelope version rejected cleanly");
+
+            Assert(ExpectThrows<InvalidDataException>(() => QuickSaveCodec.Deserialize(Array.Empty<byte>())),
+                "Empty file rejected cleanly");
+
+            Assert(ExpectThrows<JsonException>(() => QuickSaveCodec.Deserialize(System.Text.Encoding.UTF8.GetBytes("{ broken json :::"))),
+                "Corrupt plain JSON rejected with JsonException");
+        }
+
+        private static void TestContinueArrowLayoutExpansion()
+        {
+            Console.WriteLine("\n[TestContinueArrowLayoutExpansion]");
+
+            // Vanilla CONTINUE @2.5 (~1.196) -> CONTINUE (QUICKSAVE) @2.5 (~2.976), scaled up to hover fontSize 2.8
+            float idleDelta = ContinueArrowLayout.ComputeHalfWidthExpansion(
+                vanillaWidth: 1.1959f,
+                targetWidth: 2.9756f,
+                currentFontSize: 2.5f,
+                tmpScaleX: 1.0001f,
+                arrowSelectorScaleX: 1.0f);
+            float expectedHoverDelta = (2.9756f - 1.1959f) * 0.5f * (2.8f / 2.5f) * 1.0001f;
+            Assert(Math.Abs(idleDelta - expectedHoverDelta) < 0.0005f,
+                $"Idle fontSize=2.5 expands to hover width delta ({idleDelta:F4} ~= {expectedHoverDelta:F4})");
+
+            // Already hovered (fontSize=2.8): no extra hover scale applied
+            float hoverDelta = ContinueArrowLayout.ComputeHalfWidthExpansion(
+                vanillaWidth: 1.3394f,
+                targetWidth: 3.3327f,
+                currentFontSize: 2.8f,
+                tmpScaleX: 1.0f,
+                arrowSelectorScaleX: 1.0f);
+            Assert(Math.Abs(hoverDelta - ((3.3327f - 1.3394f) * 0.5f)) < 0.0005f,
+                $"Hover fontSize=2.8 uses exact half-width delta without double-scaling ({hoverDelta:F4})");
+
+            // Same or shorter text -> zero expansion
+            Assert(ContinueArrowLayout.ComputeHalfWidthExpansion(1.34f, 1.34f, 2.5f) == 0f,
+                "Equal width text produces 0 arrow expansion");
+            Assert(ContinueArrowLayout.ComputeHalfWidthExpansion(1.34f, 1.00f, 2.5f) == 0f,
+                "Shorter text produces 0 arrow expansion");
+
+            // Invalid / uninitialized measurements -> safe fallback
+            Assert(ContinueArrowLayout.ComputeHalfWidthExpansion(0f, 3.0f, 2.5f) == ContinueArrowLayout.FallbackQuicksaveHalfExpand,
+                "Zero vanilla width falls back to default expansion");
+            Assert(ContinueArrowLayout.ComputeHalfWidthExpansion(float.NaN, 3.0f, 2.5f) == ContinueArrowLayout.FallbackQuicksaveHalfExpand,
+                "NaN measurement falls back to default expansion");
+        }
+
+        private static void TestCullerRestorePolicy()
+        {
+            Console.WriteLine("\n[TestCullerRestorePolicy]");
+
+            // Plain base Culler in Auto with _last_enabled=false (e.g. /ROOMS, _NORTH RIVER, GROUND PANELS)
+            // MUST remain passive so child rooms like /ROOMS/Entrance Hall are never disabled.
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingAuto, savedIsDrawing: false, isDynamicCuller: false)
+                    == CullerRestoreAction.LeavePassiveAuto,
+                "Plain base Culler in Auto with savedIsDrawing=false stays passive (fixes Entrance Hall glitch)");
+
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingAuto, savedIsDrawing: true, isDynamicCuller: false)
+                    == CullerRestoreAction.ForceTurnOn,
+                "Plain base Culler in Auto with savedIsDrawing=true forces TurnOn");
+
+            // Forced_off & Forced_on always apply regardless of dynamic vs base Culler (preserves Reservoir fix)
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingForcedOff, savedIsDrawing: false, isDynamicCuller: false)
+                    == CullerRestoreAction.ForceTurnOff,
+                "Plain base Culler in Forced_off forces TurnOff (Reservoir/underground cull)");
+
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingForcedOff, savedIsDrawing: true, isDynamicCuller: true)
+                    == CullerRestoreAction.ForceTurnOff,
+                "Dynamic Culler in Forced_off forces TurnOff");
+
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingForcedOn, savedIsDrawing: false, isDynamicCuller: false)
+                    == CullerRestoreAction.ForceTurnOn,
+                "Plain base Culler in Forced_on forces TurnOn");
+
+            // Dynamic Cullers (Room / ExternalObjects) in Auto follow saved _last_enabled
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingAuto, savedIsDrawing: true, isDynamicCuller: true)
+                    == CullerRestoreAction.ForceTurnOn,
+                "Dynamic Culler (Room/ExternalObjects) in Auto with savedIsDrawing=true forces TurnOn");
+
+            Assert(
+                CullerRestorePolicy.Decide(CullerRestorePolicy.CullingAuto, savedIsDrawing: false, isDynamicCuller: true)
+                    == CullerRestoreAction.ForceTurnOff,
+                "Dynamic Culler (Room/ExternalObjects) in Auto with savedIsDrawing=false forces TurnOff");
+        }
+
+        private static void TestExplorationUiPolicy()
+        {
+            Console.WriteLine("\n[TestExplorationUiPolicy]");
+
+            Assert(ExplorationUiPolicy.IsMenuIdleState("start"), "start is a valid Tab menu idle state");
+            Assert(ExplorationUiPolicy.IsMenuIdleState("start 2"), "start 2 is a valid Tab menu idle state");
+            Assert(!ExplorationUiPolicy.IsMenuIdleState("State 11"), "State 11 (deactivated) is not idle");
+            Assert(!ExplorationUiPolicy.IsMenuIdleState("DRAFTING MAP"), "DRAFTING MAP is not idle");
+
+            Assert(ExplorationUiPolicy.IsMenuOpenState("Menu State"), "Menu State is recognized as legitimately open");
+            Assert(ExplorationUiPolicy.IsMenuBlockedState("State 11"), "State 11 is classified as blocked");
+            Assert(ExplorationUiPolicy.IsMenuBlockedState("DRAFTING MAP"), "DRAFTING MAP is classified as blocked");
+            Assert(!ExplorationUiPolicy.IsMenuBlockedState("Menu State"), "Menu State is NOT classified as blocked");
+
+            Assert(
+                !ExplorationUiPolicy.ShouldHealMenuAfterLoad(true, true, "start", false, false, false),
+                "Healthy MENU in 'start' needs no post-load repair");
+            Assert(
+                ExplorationUiPolicy.ShouldHealMenuAfterLoad(true, true, "State 11", false, false, false),
+                "Deactivated MENU in 'State 11' triggers post-load repair");
+            Assert(
+                ExplorationUiPolicy.ShouldHealMenuAfterLoad(true, true, "start", false, false, true),
+                "Stale currently frozen=true on MENU triggers post-load repair");
+
+            // Watchdog safety: never disturb legitimate player modals
+            Assert(
+                !ExplorationUiPolicy.ShouldWatchdogHealMenu(anyLegitimateModalOpen: true, true, true, "State 11"),
+                "Watchdog stands down whenever a legitimate modal/draft/pause is open");
+            Assert(
+                ExplorationUiPolicy.ShouldWatchdogHealMenu(anyLegitimateModalOpen: false, true, true, "State 11"),
+                "Watchdog recovers orphaned State 11 lockout when no modal is open");
+            Assert(
+                ExplorationUiPolicy.ShouldWatchdogHealMenu(anyLegitimateModalOpen: false, true, true, "DRAFTING MAP"),
+                "Watchdog recovers orphaned DRAFTING MAP lockout when no draft is active");
+            Assert(
+                !ExplorationUiPolicy.ShouldWatchdogHealMenu(anyLegitimateModalOpen: false, true, true, "Menu State"),
+                "Watchdog never closes a legitimately open Menu State");
+        }
+    }
+}

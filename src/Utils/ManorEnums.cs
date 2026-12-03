@@ -1,8 +1,8 @@
+using System;
 using UnityEngine;
-using BluePrince.Modding.QuickSave;
-using Vector3 = UnityEngine.Vector3;
+using YggBpQuickSave.Schema;
 
-namespace QuickSave.Utils
+namespace YggBpQuickSave.Utils
 {
     public struct ManorPosition
     {
@@ -15,37 +15,29 @@ namespace QuickSave.Utils
             Column = column;
         }
 
-        public override string ToString() => $"{(char)('A' + (int)Column - 1)}{(int)Rank}";
+        public bool IsValid => Column >= Column.A && Column <= Column.E && Rank >= Rank.R1 && Rank <= Rank.R9;
+
+        public int TileIndex => IsValid ? (Rank.ToZ() * 5) + Column.ToX() + 1 : -1;
+
+        public override string ToString() => IsValid ? $"{(char)('A' + (int)Column - 1)}{(int)Rank}" : "Invalid";
     }
 
     public static class ManorExtensions
     {
-        // --------------------------------------------------------------------
-        // Column / X Conversions (A-E <-> 0-4)
-        // --------------------------------------------------------------------
         public static int ToX(this Column column) => (int)column - 1;
-        public static Column ToColumn(int x) => (Column)(x + 1);
+        public static Column ToColumn(int x) => (x >= 0 && x < 5) ? (Column)(x + 1) : Column.Unspecified;
 
-        // --------------------------------------------------------------------
-        // Rank / Z Conversions (1-9 <-> 0-8)
-        // --------------------------------------------------------------------
         public static int ToZ(this Rank rank) => (int)rank - 1;
-        public static Rank ToRank(int z) => (Rank)(z + 1);
+        public static Rank ToRank(int z) => (z >= 0 && z < 9) ? (Rank)(z + 1) : Rank.Unspecified;
 
-        // --------------------------------------------------------------------
-        // Rotation / RotationY Conversions
-        // --------------------------------------------------------------------
         public static float ToRotationY(this Rotation rotation) => (int)rotation * 90f;
         public static Rotation ToRotation(float rotationY)
         {
-            int steps = Mathf.RoundToInt(rotationY / 90f) % 4;
+            int steps = (int)MathF.Round(rotationY / 90f) % 4;
             if (steps < 0) steps += 4;
             return (Rotation)steps;
         }
 
-        // --------------------------------------------------------------------
-        // World Position Helpers
-        // --------------------------------------------------------------------
         public static Vector3 GetWorldPosition(Rank rank, Column column, float y = 0f)
         {
             float x = 15f + column.ToX() * 10f;
@@ -55,8 +47,8 @@ namespace QuickSave.Utils
 
         public static ManorPosition FromWorldPosition(Vector3 position)
         {
-            int xIndex = Mathf.RoundToInt((position.x - 15f) / 10f);
-            int zIndex = Mathf.RoundToInt((position.z - 15f) / 10f);
+            int xIndex = (int)MathF.Round((position.x - 15f) / 10f);
+            int zIndex = (int)MathF.Round((position.z - 15f) / 10f);
             return new ManorPosition(ToRank(zIndex), ToColumn(xIndex));
         }
 

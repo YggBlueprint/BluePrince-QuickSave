@@ -1,35 +1,34 @@
-# QuickSave Mod for Blue Prince
+# (BETA) QuickSave for Blue Prince
 
-QuickSave is an attempt to add a "Quick Save" functionality to **Blue Prince**, built on the **MelonLoader** framework. It introduces a experimental half-working in-day save system so that you can quit the game without "Calling it a day" and resume where you left off.
+**QuickSave** adds a single-slot **"Take a Break"** mid-day suspend-and-resume system to **Blue Prince**, built on the MelonLoader framework.  
 
-## Key Features
+**SPOILERS**: Note that the code files of this project make no effort to hide the inner workings of the game. Don't read the code if you care about spoilers (or your sanity). 
 
-*   **Menu Integration**: The Main Menu "Continue" button automatically detects if a valid quicksave exists for your active profile and day. The in-game menu's "Save and Quit" button is replaced with a "QuickSave and Quit" button.
-*   **Manor Layout Persistence**: Restores the exact arrangement of rooms across the 5x9 grid, including their rotations and map markers.
-    * Known issues: the Garage is weird and not properly restored.
-    * Rooms upgraded on the current day probably won't be upgraded when they are restored.
-    * Not fully tested with all rooms, although rooms upgraded on previous days seem to work.
-    * Outer room not implemented yet.
-    * Doors of rotated rooms seem to be bugged; a second door unexpectedly appears behind. I haven't been able to identify what's missing yet. 
-*   **Player & Inventory State**: Captures player position and full inventory (Steps, Keys, Gems, Gold, Dice, and Stars).
-*   **Item Persistence**: Gives the player the items they had when they saved. Items still in the manor (ex. Keys and Gems) are restored to their original positions.
-*   **Puzzle State Tracking**: Experimental support for persisting specific room-level puzzle progress (e.g., opened boxes in the Parlor).
-    * Known issue: literally only the Parlor is supported for now, and it won't track progress towards the Parlor trophy. 
+## Features
 
-## Technical Implementation
+- **"Take a Break" Lifecycle (Day 2+)**: Starting on **Day 2**, Pause Menu `SAVE & QUIT` becomes `QUICKSAVE & QUIT` (leaving `CALL IT A DAY` intact). On Day 1—before Blue Prince has created a vanilla save file for the profile—QuickSave/QuickLoad stay disabled and `SAVE & QUIT` retains its normal vanilla behavior. Quicksaves are stored in `UserData/YggBp-QuickSave/slot<N>.json` (obfuscated/compressed in `Release` builds to avoid accidental spoilers, or human-readable JSON in `Debug` builds—both builds can read each other's save files), kept across reloads for crash safety, and automatically deleted once you **Call it a Day** and Blue Prince completes its real save.
+- **Main Menu Recovery**: On Day 2+ profiles, `Continue` becomes `CONTINUE (QUICKSAVE)` after validating profile slot, day, format version, and required room mods. Corrupt or mod-mismatched files are automatically quarantined to `.bak` so profiles are never soft-locked.
+- **Full Restoration**: The mod is meant to completely snapshot your in-game day. If you've played a lot of Blue Prince, you'll know that means there's a lot of things that need to be restored. I've done some basic testing that this works for rooms, inventory, items, etc. but did not have time to test every single unlock and outside-of-manor save states. Please report bugs if you find any so I can fix them for others :)
 
-Mostly vibe-coded: I gave instructions to Antigravity (various models, but mostly Gemini) based on what I observed in [UnityExplorer](https://github.com/sinai-dev/UnityExplorer) and then tweaked things until they mostly worked.
+## Installation & Configuration
 
-The code is a bit messy but should be self-explanatory; we poke at things in the game's internals (GameObjects and PlayMakerFSM components) to read and write the data we need.
+### Installation
+1. Download [MelonLoader](https://melonwiki.xyz/) and install it for **Blue Prince**, if you do not already have it.
+2. Download the latest release ZIP from the [Releases](https://github.com/YggBlueprint/BluePrince-QuickSave/releases) page.
+3. Extract the ZIP directly into your Blue Prince game folder (typically `C:\Program Files (x86)\Steam\steamapps\common\Blue Prince`) so that `YggBp-QuickSave.dll` is placed in `Mods/YggBp-QuickSave.dll`.
+4. Launch the game. From Day 2 onwards, `SAVE & QUIT` in the in-game Pause Menu appears as `QUICKSAVE & QUIT`, and the Main Menu shows `CONTINUE (QUICKSAVE)` whenever a valid quicksave exists for your active profile and day.
 
-The likely most interesting logic is in `FsmHookManager` - it allows us to hook into the game's FSMs and execute code when certain events are triggered, for example when the player enters a room or interacts with an object. See `Core.cs`' `OnSceneWasInitialized` method for an example: we initiate a Coroutine (to perform the quick-load) once the `DAY`'s FSM reaches a state where the player is about to get control of their character.
+## For Mod Authors
+See [docs/MOD_INTEGRATION.md](docs/MOD_INTEGRATION.md) for how external mods can integrate with YggBp-QuickSave via declarative `YggBp-QuickSave-integration-rules.json` rules or the optional `YggBpQuickSave.Api` C# interfaces.
 
-Other mod developers may also be interested in the `FsmLoggingManager`, which can be used to log (to the console, in real time) all state transitions and actions of a specific FSM to see how it interacts with other objects. This was used in conjunction with [PlayMakerDocumenter](https://github.com/markekraus/PlayMakerDocumenter) to learn about the game's FSMs. See the example scripts in the `FsmLoggingManagerExamples` folder for usage examples.
+Please provide feedback on the integration points - I'm curious to know if there's a cleaner way to do this or APIs I should add to support whatever your mod is trying to do.
 
-## Installation
+## Developer Tools (Debug Builds Only)
+In `Debug` builds (excluded from `Release` DLLs), set `DevMode = true` in `MelonPreferences.cfg` to enable:
+- `Ctrl + Shift + D`: Dump current room hierarchy/FSM diff to `UserData/YggBp-QuickSave/debug_diffs/`.
+- `Ctrl + 1/2/3` and `Ctrl + Shift + 1/2/3`: Save/load manual test slots (`slot<N>_Manual.json`).
+- `YggBpQuickSave.DebugUtils.QuickSaveTestHooks`: Single-expression static helpers callable from runtime C# consoles or test harnesses (`QuickSaveNow`, `QuickLoadNow`, `CheckCanSave`, `VerifySavedFileSummary`, `DumpCurrentRoomDiff`, `GetQuickSaveStatus`).
 
-1.  Ensure you have [MelonLoader](https://melonwiki.xyz/) installed for Blue Prince.
-2.  Install the install the Protocol buffer compiler. You can find it [here](https://protobuf.dev/installation/).
-3.  Build the project to get `QuickSave.dll` into your game's `Mods` folder. You may need to tweak the PostBuild event in the .csproj file to point to your game's directory.
+## Credits
 
-The mod was tested on version 1.6.1 and will likely break with future updates.
+Vibe-coded with Gemini Neon.
