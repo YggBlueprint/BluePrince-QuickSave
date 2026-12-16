@@ -407,4 +407,65 @@ namespace YggBpQuickSave.Engine
             return s.Replace(" ", string.Empty).Replace("-", string.Empty).Trim();
         }
     }
+
+    /// <summary>
+    /// Pure, unit-testable orientation policy for self-rotating Garage prefabs:
+    /// Garage/_NONSTATIC activates CREEP (South doorway) when W DeadEnd is &lt; 0.4 m from the West edge sensor
+    /// at yaw 0°, or activates PIERCE (East doorway), rotates -90° back to yaw 0°, and flips WallSouth/WallEast
+    /// when drafted from East (e.g. B5 -&gt; A5) at initial spawn yaw 90°.
+    /// Monk Outer Garage runs Outerdraft -&gt; Rotate 2 (+90° and PIERCE).
+    /// </summary>
+    public static class GarageOrientationPolicy
+    {
+        public static bool IsGarageEngine(string engineName)
+        {
+            return !string.IsNullOrWhiteSpace(engineName)
+                && string.Equals(engineName.Trim(), "GARAGE", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static float ResolvePreBeginSpawnYaw(
+            string engineName,
+            float savedYaw,
+            bool isOuterRoom,
+            bool garagePierce,
+            bool fromPool)
+        {
+            if (!IsGarageEngine(engineName) || fromPool)
+                return savedYaw;
+
+            if (isOuterRoom)
+                return NormalizeYaw(savedYaw - 90f);
+
+            if (garagePierce)
+                return NormalizeYaw(savedYaw + 90f);
+
+            return savedYaw;
+        }
+
+        public static string ResolveMapTileDirectionVar(string engineName, Rotation rotation, bool garagePierce)
+        {
+            if (IsGarageEngine(engineName) && garagePierce && rotation == Rotation.Rotate0)
+                return "WEST";
+
+            return rotation switch
+            {
+                Rotation.Rotate0 => "NORTH",
+                Rotation.Rotate90 => "EAST",
+                Rotation.Rotate180 => "SOUTH",
+                Rotation.Rotate270 => "WEST",
+                _ => "NORTH"
+            };
+        }
+
+        public static string ResolveEntryDoorLocalName(string engineName, bool garagePierce)
+        {
+            return IsGarageEngine(engineName) && garagePierce ? "E Door" : "S Door";
+        }
+
+        public static float NormalizeYaw(float deg)
+        {
+            float r = deg % 360f;
+            return r < 0f ? r + 360f : r;
+        }
+    }
 }

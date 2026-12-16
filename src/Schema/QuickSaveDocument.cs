@@ -88,7 +88,7 @@ namespace YggBpQuickSave.Schema
         public int CurrentDay { get; set; }
         public string SavedUtc { get; set; } = string.Empty;
         public string GameVersion { get; set; } = string.Empty;
-        public string QuickSaveVersion { get; set; } = "0.92";
+        public string QuickSaveVersion { get; set; } = "0.93";
         public Dictionary<string, string> ActiveMods { get; set; } = new Dictionary<string, string>();
         public List<string> RequiredRoomMods { get; set; } = new List<string>();
     }
@@ -168,6 +168,7 @@ namespace YggBpQuickSave.Schema
         public string OwnerModId { get; set; }
         public string ModRoomStateJson { get; set; }
         public List<DoorSnapshot> Doors { get; set; }
+        public bool GaragePierce { get; set; }
     }
 
     public sealed class DoorSnapshot
@@ -276,6 +277,8 @@ namespace YggBpQuickSave.Schema
         public QuatDto LocalRotation { get; set; }
         public Vec3Dto LocalScale { get; set; }
         public List<bool> ColliderEnabled { get; set; }
+        public int? AnimatorStateHash { get; set; }
+        public float? AnimatorNormalizedTime { get; set; }
         public List<FsmComponentSnapshot> FsmDiffs { get; set; }
         public List<ArrayListProxySnapshot> ArrayListDiffs { get; set; }
         public List<HashTableProxySnapshot> HashTableDiffs { get; set; }

@@ -355,7 +355,7 @@ namespace YggBpQuickSave
                 CurrentDay = currentDay,
                 SavedUtc = DateTime.UtcNow.ToString("O"),
                 GameVersion = Application.version ?? string.Empty,
-                QuickSaveVersion = "0.92"
+                QuickSaveVersion = "0.93"
             };
 
             var melons = MelonBase.RegisteredMelons;

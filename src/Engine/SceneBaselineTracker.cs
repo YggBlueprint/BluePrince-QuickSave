@@ -16,6 +16,10 @@ namespace YggBpQuickSave.Engine
         public Quaternion LocalRotation;
         public Vector3 LocalScale;
         public bool[] ColliderEnabled;
+        public bool HasAnimator;
+        public int AnimatorStateHash;
+        public float AnimatorNormalizedTime;
+        public bool AnimatorLoop;
         public List<FsmComponentSnapshot> Fsms;
         public List<ArrayListProxySnapshot> ArrayLists;
         public List<HashTableProxySnapshot> HashTables;
@@ -87,6 +91,7 @@ namespace YggBpQuickSave.Engine
             "/UNDERGROUND/WATCH TOWERS/_CULLABLE Watch Tower/_GAMEPLAY",
             "/UNDERGROUND/Safe House/_CULLABLE - Safehouse/_ GAMEPLAY",
             "/Standalone Rooms",
+            "/__SYSTEM/GRID GROUNDS",
             "/UI OVERLAY CAM/Commissary Menu",
             "/UI OVERLAY CAM/Kitchen Menu",
             "/UI OVERLAY CAM/Giftshop Menu",
@@ -303,6 +308,16 @@ namespace YggBpQuickSave.Engine
                 node.ColliderEnabled = new bool[cols.Length];
                 for (int i = 0; i < cols.Length; i++)
                     node.ColliderEnabled[i] = cols[i] != null && cols[i].enabled;
+            }
+
+            var anim = go.GetComponent<Animator>();
+            if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null && anim.layerCount > 0)
+            {
+                var st = anim.GetCurrentAnimatorStateInfo(0);
+                node.HasAnimator = true;
+                node.AnimatorStateHash = st.fullPathHash;
+                node.AnimatorNormalizedTime = AnimatorDiffPolicy.NormalizeTime(st.normalizedTime, st.loop);
+                node.AnimatorLoop = st.loop;
             }
 
             var fsms = go.GetComponents<PlayMakerFSM>();

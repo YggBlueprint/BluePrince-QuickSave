@@ -15,7 +15,7 @@ using YggBpQuickSave.Utils;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-[assembly: MelonInfo(typeof(YggBpQuickSave.Core), "YggBp-QuickSave", "0.92", "YggBlueprint", null)]
+[assembly: MelonInfo(typeof(YggBpQuickSave.Core), "YggBp-QuickSave", "0.93", "YggBlueprint", null)]
 [assembly: MelonGame("Dogubomb", "BLUE PRINCE")]
 
 namespace YggBpQuickSave
@@ -38,7 +38,7 @@ namespace YggBpQuickSave
             _harmony.PatchAll(typeof(FsmEnterStatePatch));
             _harmony.PatchAll(typeof(FsmProcessEventPatch));
 
-            Logger.Msg("YggBp-QuickSave v0.92 initialized.");
+            Logger.Msg("YggBp-QuickSave v0.93 initialized.");
         }
 
         public override void OnSceneWasInitialized(int buildIndex, string sceneName)

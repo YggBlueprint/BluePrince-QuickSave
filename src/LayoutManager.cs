@@ -37,6 +37,7 @@ namespace YggBpQuickSave
                 var rec = records[i];
                 if (rec.GameObject == null || !rec.GameObject.activeInHierarchy) continue;
 
+                bool isGarage = GarageOrientationPolicy.IsGarageEngine(rec.EngineName);
                 var saved = new SavedRoomSnapshot
                 {
                     Key = rec.Key,
@@ -46,13 +47,14 @@ namespace YggBpQuickSave
                     UpgradeLevelAtDraft = rec.UpgradeLevelAtDraft,
                     Column = rec.Column,
                     Rank = rec.Rank,
-                    Rotation = rec.Rotation,
+                    Rotation = isGarage ? ManorExtensions.ToRotation(rec.GameObject.transform.eulerAngles.y) : rec.Rotation,
                     IsOuterRoom = rec.IsOuterRoom,
                     ExactPosition = rec.IsOuterRoom ? new Vec3Dto(rec.ExactPosition) : null,
-                    ExactRotationY = rec.IsOuterRoom ? rec.ExactRotationY : (float?)null,
+                    ExactRotationY = rec.IsOuterRoom ? rec.GameObject.transform.eulerAngles.y : (float?)null,
                     DraftOrderIndex = rec.DraftOrderIndex,
                     OwnerModId = rec.OwnerModId,
-                    Doors = CaptureRoomDoors(rec.GameObject)
+                    Doors = CaptureRoomDoors(rec.GameObject),
+                    GaragePierce = isGarage && IsGarageInPierceMode(rec.GameObject)
                 };
 
                 var provider = QuickSaveApi.FindRoomProvider(rec.EngineName);
@@ -208,7 +210,10 @@ namespace YggBpQuickSave
             for (int i = 0; i < placedList.Count; i++)
             {
                 var (saved, go) = placedList[i];
-                if (saved.IsOuterRoom || go == null) continue;
+                if (go == null) continue;
+                if (GarageOrientationPolicy.IsGarageEngine(saved.EngineName))
+                    EnsureGarageOrientation(go, saved);
+                if (saved.IsOuterRoom) continue;
                 if (string.Equals(saved.Name, "Entrance Hall", StringComparison.OrdinalIgnoreCase)) continue;
                 var tileGo = SetTargetTileContext(saved);
                 if (tileGo != null)
@@ -319,9 +324,11 @@ namespace YggBpQuickSave
             float targetYaw = saved.IsOuterRoom
                 ? (saved.ExactRotationY ?? 124.23f)
                 : saved.Rotation.ToRotationY();
+            float spawnYaw = GarageOrientationPolicy.ResolvePreBeginSpawnYaw(
+                saved.EngineName, targetYaw, saved.IsOuterRoom, saved.GaragePierce, fromPool);
 
             roomGo.transform.position = targetPos;
-            roomGo.transform.rotation = Quaternion.Euler(0f, targetYaw, 0f);
+            roomGo.transform.rotation = Quaternion.Euler(0f, spawnYaw, 0f);
 
             roomGo.SetActive(true);
 
@@ -361,8 +368,25 @@ namespace YggBpQuickSave
                 }
             }
 
-            // Fire Begin so room light layers, Addressables meshes, and interior FSMs initialize
-            RoomHelper.TriggerRoomBegin(roomGo);
+            // Fire Begin so room light layers, Addressables meshes, and interior FSMs initialize.
+            // For fresh Monk Outer Garage, set Global Manager.outerdraft = true around Begin so
+            // Garage's Outerdraft state runs natively (destroying Manor facade breakers & firing Rotate 2).
+            bool toggleOuterGarageFlag = saved.IsOuterRoom && !fromPool && GarageOrientationPolicy.IsGarageEngine(saved.EngineName);
+            bool prevOuterDraft = false;
+            if (toggleOuterGarageFlag)
+            {
+                prevOuterDraft = FsmHelper.GetFsmBool("/Global Manager", "outerdraft") ?? false;
+                FsmHelper.SetFsmBool("/Global Manager", "outerdraft", true);
+            }
+            try
+            {
+                RoomHelper.TriggerRoomBegin(roomGo);
+            }
+            finally
+            {
+                if (toggleOuterGarageFlag)
+                    FsmHelper.SetFsmBool("/Global Manager", "outerdraft", prevOuterDraft);
+            }
 
             if (saved.IsOuterRoom)
             {
@@ -582,6 +606,51 @@ namespace YggBpQuickSave
             return enginePrefab;
         }
 
+        private static bool IsGarageInPierceMode(GameObject garageGo)
+        {
+            if (garageGo == null) return false;
+            var pierceTf = garageGo.transform.Find("_NONSTATIC/PIERCE");
+            if (pierceTf != null && pierceTf.gameObject.activeSelf)
+                return true;
+            var creepTf = garageGo.transform.Find("_NONSTATIC/CREEP");
+            if (creepTf != null && creepTf.gameObject.activeSelf)
+                return false;
+            var roomComp = garageGo.GetComponent<Room>();
+            return roomComp != null && roomComp.WallEast == WallType.Door && roomComp.WallSouth != WallType.Door;
+        }
+
+        private static void EnsureGarageOrientation(GameObject garageGo, SavedRoomSnapshot saved)
+        {
+            if (garageGo == null || saved == null) return;
+            try
+            {
+                bool wantPierce = saved.IsOuterRoom || saved.GaragePierce;
+                var pierceTf = garageGo.transform.Find("_NONSTATIC/PIERCE");
+                var creepTf = garageGo.transform.Find("_NONSTATIC/CREEP");
+                if (pierceTf != null && pierceTf.gameObject.activeSelf != wantPierce)
+                    pierceTf.gameObject.SetActive(wantPierce);
+                if (creepTf != null && creepTf.gameObject.activeSelf != !wantPierce)
+                    creepTf.gameObject.SetActive(!wantPierce);
+
+                float finalYaw = saved.IsOuterRoom
+                    ? (saved.ExactRotationY ?? 124.23f)
+                    : saved.Rotation.ToRotationY();
+                if (Mathf.Abs(Mathf.DeltaAngle(garageGo.transform.eulerAngles.y, finalYaw)) > 1f)
+                    garageGo.transform.rotation = Quaternion.Euler(0f, finalYaw, 0f);
+
+                var roomComp = garageGo.GetComponent<Room>();
+                if (roomComp != null)
+                {
+                    roomComp.WallSouth = wantPierce ? WallType.Closed : WallType.Door;
+                    roomComp.WallEast = wantPierce ? WallType.Door : WallType.Closed;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[Layout] EnsureGarageOrientation warning: {ex.Message}");
+            }
+        }
+
         private static void SyncGarageExterior(GameObject garageGo, SavedRoomSnapshot saved)
         {
             try
@@ -648,14 +717,8 @@ namespace YggBpQuickSave
                         var engFsm = engTf != null ? FsmHelper.FindFsm(engTf.gameObject) : null;
                         if (engFsm != null)
                         {
-                            string dirVar = saved.Rotation switch
-                            {
-                                Rotation.Rotate0 => "NORTH",
-                                Rotation.Rotate90 => "EAST",
-                                Rotation.Rotate180 => "SOUTH",
-                                Rotation.Rotate270 => "WEST",
-                                _ => "NORTH"
-                            };
+                            string dirVar = GarageOrientationPolicy.ResolveMapTileDirectionVar(
+                                saved.EngineName, saved.Rotation, saved.GaragePierce);
                             var tex = engFsm.FsmVariables.FindFsmTexture(dirVar)?.Value;
                             if (tex != null)
                             {
@@ -1201,8 +1264,10 @@ namespace YggBpQuickSave
                     }
                 }
 
-                // Every drafted room enters from its local South threshold (even if _DOORS omits S Door because the entry wall is an open arch)
-                int? entryDir = RoomHelper.GetDoorWorldDir("S Door", saved.Rotation.ToRotationY());
+                // Every drafted room enters from its local South threshold (except Garage PIERCE mode, which
+                // rotates back to yaw 0° with its doorway on local East instead of South).
+                string entryDoorName = GarageOrientationPolicy.ResolveEntryDoorLocalName(saved.EngineName, saved.GaragePierce);
+                int? entryDir = RoomHelper.GetDoorWorldDir(entryDoorName, saved.Rotation.ToRotationY());
                 if (entryDir.HasValue) dirs.Add(entryDir.Value);
 
                 // Merge (UnionWith) instead of replacing so Entrance Hall (C1) and Antechamber (C9)

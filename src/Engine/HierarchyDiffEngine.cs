@@ -241,6 +241,16 @@ namespace YggBpQuickSave.Engine
                     }
                 }
 
+                if (nd.AnimatorStateHash.HasValue)
+                {
+                    var anim = go.GetComponent<Animator>();
+                    if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null && anim.layerCount > 0)
+                    {
+                        anim.Play(nd.AnimatorStateHash.Value, 0, nd.AnimatorNormalizedTime ?? 1f);
+                        anim.Update(0f);
+                    }
+                }
+
                 if (nd.FsmDiffs != null && nd.FsmDiffs.Count > 0)
                 {
                     var fsms = go.GetComponents<PlayMakerFSM>();
@@ -287,6 +297,15 @@ namespace YggBpQuickSave.Engine
 
             if (c.ColliderEnabled != null && (b.ColliderEnabled == null || !BoolArrayEquals(b.ColliderEnabled, c.ColliderEnabled)))
                 (diff ??= new NodeDiff { RelPath = relPath }).ColliderEnabled = new List<bool>(c.ColliderEnabled);
+
+            if (AnimatorDiffPolicy.ShouldEmitDiff(
+                b.HasAnimator, b.AnimatorStateHash, b.AnimatorNormalizedTime,
+                c.HasAnimator, c.AnimatorStateHash, c.AnimatorNormalizedTime, c.AnimatorLoop))
+            {
+                diff ??= new NodeDiff { RelPath = relPath };
+                diff.AnimatorStateHash = c.AnimatorStateHash;
+                diff.AnimatorNormalizedTime = c.AnimatorNormalizedTime;
+            }
 
             if (c.Fsms != null && c.Fsms.Count > 0)
             {
@@ -428,6 +447,50 @@ namespace YggBpQuickSave.Engine
                 JsonSerializer.Serialize(a, QuickSaveJson.Options),
                 JsonSerializer.Serialize(b, QuickSaveJson.Options),
                 StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Pure, unit-testable policy for capturing and diffing Unity Animator layer-0 state
+    /// (e.g. Garage Door L1 "Open Garage", animated safes, trunks, levers, and gates)
+    /// without emitting noisy per-frame diffs on looping idle clips.
+    /// </summary>
+    public static class AnimatorDiffPolicy
+    {
+        public const float NonLoopTimeEpsilon = 0.05f;
+
+        public static float NormalizeTime(float rawNormalizedTime, bool isLoop)
+        {
+            if (float.IsNaN(rawNormalizedTime) || float.IsInfinity(rawNormalizedTime))
+                return 0f;
+            if (isLoop)
+            {
+                float r = rawNormalizedTime % 1f;
+                return r < 0f ? r + 1f : r;
+            }
+            if (rawNormalizedTime < 0f) return 0f;
+            if (rawNormalizedTime > 1f) return 1f;
+            return rawNormalizedTime;
+        }
+
+        public static bool ShouldEmitDiff(
+            bool baselineHasAnimator,
+            int baselineHash,
+            float baselineNormTime,
+            bool currentHasAnimator,
+            int currentHash,
+            float currentNormTime,
+            bool currentIsLoop)
+        {
+            if (!currentHasAnimator || currentHash == 0)
+                return false;
+            if (!baselineHasAnimator)
+                return true;
+            if (currentHash != baselineHash)
+                return true;
+            if (!currentIsLoop && MathF.Abs(currentNormTime - baselineNormTime) > NonLoopTimeEpsilon)
+                return true;
+            return false;
         }
     }
 }

@@ -53,6 +53,8 @@ namespace YggBpQuickSave.Tests
             TestShopStockPolicy();
             TestRoomUpgradePolicy();
             TestDeepPickupAndDoorLeafRoundTrip();
+            TestGarageOrientationPolicy();
+            TestAnimatorDiffPolicy();
 
             Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
             return _failed == 0 ? 0 : 1;
@@ -902,6 +904,115 @@ namespace YggBpQuickSave.Tests
                 "PickupSnapshot ChildLocalRotations round-trips cleanly");
             Assert(back.Layout?.Rooms?.Count == 1 && back.Layout.Rooms[0].Doors?[0].DoorLeafName == "Door Y A",
                 "DoorSnapshot.DoorLeafName round-trips cleanly");
+        }
+
+        private static void TestGarageOrientationPolicy()
+        {
+            Console.WriteLine("\n[TestGarageOrientationPolicy]");
+
+            Assert(GarageOrientationPolicy.IsGarageEngine("GARAGE"), "GARAGE matched");
+            Assert(GarageOrientationPolicy.IsGarageEngine("Garage"), "Garage case-insensitive matched");
+            Assert(!GarageOrientationPolicy.IsGarageEngine("DARKROOM"), "DARKROOM not Garage");
+
+            // Fresh Manor Garage in PIERCE mode (drafted from B5 -> A5, settled at yaw 0°):
+            // must spawn at pre-rotate yaw 90° so Garage/_NONSTATIC West Check -> State 2: Rotate activates PIERCE & rotates -90° back to 0°.
+            Assert(Math.Abs(GarageOrientationPolicy.ResolvePreBeginSpawnYaw("GARAGE", 0f, isOuterRoom: false, garagePierce: true, fromPool: false) - 90f) < 0.01f,
+                "Fresh Manor Garage PIERCE spawns at 90° before Begin");
+            // Fresh Manor Garage in CREEP mode (drafted from A4 -> A5, yaw 0°): stays at 0° so W DeadEnd hits West edge sensor -> CREEP.
+            Assert(Math.Abs(GarageOrientationPolicy.ResolvePreBeginSpawnYaw("GARAGE", 0f, isOuterRoom: false, garagePierce: false, fromPool: false) - 0f) < 0.01f,
+                "Fresh Manor Garage CREEP spawns at 0° before Begin");
+            // Pooled Garage (in-place QuickLoad): keeps savedYaw (EnsureGarageOrientation enforces PIERCE/CREEP directly).
+            Assert(Math.Abs(GarageOrientationPolicy.ResolvePreBeginSpawnYaw("GARAGE", 0f, isOuterRoom: false, garagePierce: true, fromPool: true) - 0f) < 0.01f,
+                "Pooled Garage keeps savedYaw");
+            // Fresh Monk Outer Garage: spawns at savedYaw - 90° so Outerdraft -> Rotate 2 (+90°) lands on savedYaw.
+            Assert(Math.Abs(GarageOrientationPolicy.ResolvePreBeginSpawnYaw("GARAGE", 124.23f, isOuterRoom: true, garagePierce: true, fromPool: false) - 34.23f) < 0.01f,
+                "Fresh Outer Garage spawns at savedYaw - 90° before Begin");
+            // Non-Garage room untouched
+            Assert(Math.Abs(GarageOrientationPolicy.ResolvePreBeginSpawnYaw("PARLOR", 270f, isOuterRoom: false, garagePierce: true, fromPool: false) - 270f) < 0.01f,
+                "Non-Garage room spawn yaw untouched");
+
+            // Blueprint Map Tile direction variable
+            Assert(GarageOrientationPolicy.ResolveMapTileDirectionVar("GARAGE", Rotation.Rotate0, garagePierce: true) == "WEST",
+                "Garage PIERCE at Rotate0 maps to WEST tile texture");
+            Assert(GarageOrientationPolicy.ResolveMapTileDirectionVar("GARAGE", Rotation.Rotate0, garagePierce: false) == "NORTH",
+                "Garage CREEP at Rotate0 maps to NORTH tile texture");
+            Assert(GarageOrientationPolicy.ResolveMapTileDirectionVar("DARKROOM", Rotation.Rotate90, garagePierce: false) == "EAST",
+                "Standard room Rotate90 maps to EAST tile texture");
+
+            // SyncAllDoors entry doorway direction
+            Assert(GarageOrientationPolicy.ResolveEntryDoorLocalName("GARAGE", garagePierce: true) == "E Door",
+                "Garage PIERCE entry doorway is local E Door (world East at yaw 0°)");
+            Assert(GarageOrientationPolicy.ResolveEntryDoorLocalName("GARAGE", garagePierce: false) == "S Door",
+                "Garage CREEP entry doorway is local S Door (world South at yaw 0°)");
+            Assert(RoomHelper.GetDoorWorldDir(GarageOrientationPolicy.ResolveEntryDoorLocalName("GARAGE", garagePierce: true), 0f) == 1,
+                "Garage PIERCE world entry dir at yaw 0° is East (1)");
+
+            // SavedRoomSnapshot.GaragePierce JSON round-trip
+            var doc = new QuickSaveDocument();
+            doc.Layout.Rooms.Add(new SavedRoomSnapshot
+            {
+                Key = "A5#0",
+                Name = "Garage",
+                EngineName = "GARAGE",
+                PrefabName = "Garage",
+                Column = Column.A,
+                Rank = Rank.R5,
+                Rotation = Rotation.Rotate0,
+                GaragePierce = true
+            });
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            var back = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+            Assert(back?.Layout?.Rooms?.Count == 1 && back.Layout.Rooms[0].GaragePierce,
+                "SavedRoomSnapshot.GaragePierce round-trips cleanly");
+        }
+
+        private static void TestAnimatorDiffPolicy()
+        {
+            Console.WriteLine("\n[TestAnimatorDiffPolicy]");
+
+            // NormalizeTime clamps non-looping clips to [0, 1] and wraps looping clips to [0, 1)
+            Assert(Math.Abs(AnimatorDiffPolicy.NormalizeTime(14.7f, isLoop: false) - 1f) < 0.001f, "Finished non-looping clip clamps to 1.0");
+            Assert(Math.Abs(AnimatorDiffPolicy.NormalizeTime(-0.2f, isLoop: false) - 0f) < 0.001f, "Negative non-looping clip clamps to 0.0");
+            Assert(Math.Abs(AnimatorDiffPolicy.NormalizeTime(0.45f, isLoop: false) - 0.45f) < 0.001f, "Mid-playback non-looping clip preserved");
+            Assert(Math.Abs(AnimatorDiffPolicy.NormalizeTime(3.25f, isLoop: true) - 0.25f) < 0.001f, "Looping clip wraps modulo 1");
+            Assert(Math.Abs(AnimatorDiffPolicy.NormalizeTime(float.NaN, isLoop: false) - 0f) < 0.001f, "NaN normalizes to 0");
+
+            // ShouldEmitDiff: state hash change always emits (e.g. Garage Idle -> Open Garage)
+            Assert(AnimatorDiffPolicy.ShouldEmitDiff(true, 111, 1f, true, 222, 1f, false),
+                "State hash change emits Animator diff");
+            // Looping idle in same state does NOT emit noisy per-frame diffs
+            Assert(!AnimatorDiffPolicy.ShouldEmitDiff(true, 111, 0.1f, true, 111, 0.7f, true),
+                "Looping clip in same state produces no spurious diff");
+            // Non-looping clip staying finished at 1.0 does NOT emit diff
+            Assert(!AnimatorDiffPolicy.ShouldEmitDiff(true, 111, 1f, true, 111, 1f, false),
+                "Unchanged non-looping clip produces no diff");
+            // Non-looping clip progressing from 0.0 -> 1.0 in same state DOES emit diff
+            Assert(AnimatorDiffPolicy.ShouldEmitDiff(true, 111, 0f, true, 111, 1f, false),
+                "Non-looping clip progress emits Animator diff");
+            // Animator absent or hash 0 never emits
+            Assert(!AnimatorDiffPolicy.ShouldEmitDiff(false, 0, 0f, false, 0, 0f, false),
+                "Missing animator produces no diff");
+
+            // NodeDiff AnimatorStateHash / AnimatorNormalizedTime JSON round-trip
+            var doc = new QuickSaveDocument();
+            doc.RoomDiffs["A5#0"] = new HierarchyDiffSnapshot
+            {
+                RootPath = "/__SYSTEM/Room Spawn Pools/Garage",
+                Nodes = new List<NodeDiff>
+                {
+                    new NodeDiff
+                    {
+                        RelPath = "_GAMEPLAY/Garage Door L1",
+                        AnimatorStateHash = -123456789,
+                        AnimatorNormalizedTime = 1.0f
+                    }
+                }
+            };
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            var back = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+            var nd = back?.RoomDiffs?["A5#0"]?.Nodes?[0];
+            Assert(nd != null && nd.AnimatorStateHash == -123456789 && Math.Abs((nd.AnimatorNormalizedTime ?? 0f) - 1f) < 0.001f,
+                "NodeDiff AnimatorStateHash & AnimatorNormalizedTime round-trip cleanly");
         }
     }
 }
