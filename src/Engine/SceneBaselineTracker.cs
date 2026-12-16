@@ -78,6 +78,14 @@ namespace YggBpQuickSave.Engine
             "/UNDERGROUND/Candle Room/_CULLABLE - gas joint",
             "/UNDERGROUND/Candle Room/_CULLABLE - candle room/_GAMEPLAY",
             "/UNDERGROUND/Candle Room/_CULLABLE - candle room/_STATIC/cullabe - PRECiPICE/Chess Room/Big Pieces",
+            "/UNDERGROUND/Catacomb/_CULLABLE - catacomb/_GAMEPLAY",
+            "/UNDERGROUND/Foremans Room/CULLABLE - Foremans Room/_GAMEPLAY",
+            "/UNDERGROUND/Gear Room/_CULLABLE - gear room/_GAMEPLAY",
+            "/UNDERGROUND/Sanctum Tunnel/_CULLABLE - sanctum tunnel/_GAMEPLAY",
+            "/UNDERGROUND/Inner Sanctum/_CULLABLE - inner sanctum/_GAMEPLAY",
+            "/UNDERGROUND/Inner Sanctum/_CULLABLE - inner sanctum/SIGIL ROOMS",
+            "/UNDERGROUND/WATCH TOWERS/_CULLABLE Watch Tower/_GAMEPLAY",
+            "/UNDERGROUND/Safe House/_CULLABLE - Safehouse/_ GAMEPLAY",
             "/Standalone Rooms",
             "/UI OVERLAY CAM/Commissary Menu",
             "/UI OVERLAY CAM/Kitchen Menu",
@@ -211,12 +219,15 @@ namespace YggBpQuickSave.Engine
                 }
             }
 
-            // Lazily baseline underground zones only when player is underground (Y < -2)
+            // Lazily baseline full underground roots when player is underground (Y < -2).
+            // Use a 0.25s cadence while underground (vs 2.0s above ground) so newly activated zones
+            // are baselined immediately before the player can interact with levers/doors inside them.
             if (now >= _nextWorldCheckAt)
             {
-                _nextWorldCheckAt = now + 2.0f;
                 var player = SceneCache.PlayerGo;
-                if (player != null && player.transform.position.y < -2.0f)
+                bool isUnderground = player != null && player.transform.position.y < -2.0f;
+                _nextWorldCheckAt = now + (isUnderground ? 0.25f : 2.0f);
+                if (isUnderground)
                 {
                     for (int i = 0; i < LazyWorldRoots.Length; i++)
                     {

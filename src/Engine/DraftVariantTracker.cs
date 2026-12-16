@@ -218,16 +218,25 @@ namespace YggBpQuickSave.Engine
             var fsm = FsmHelper.FindFsm(gpm);
             if (fsm == null || string.IsNullOrEmpty(engineName)) return 0;
 
-            // Blue Prince naming pattern: "Upgrade Parlor", "Upgrade Billiard", "Upgrade Spare Room", etc.
+            string canonicalVar = RoomUpgradePolicy.ResolveUpgradeIntVarName(engineName);
+            if (!string.IsNullOrEmpty(canonicalVar))
+            {
+                var exact = fsm.FsmVariables.FindFsmInt(canonicalVar);
+                if (exact != null) return exact.Value;
+            }
+
+            // Fallback prefix match ignoring spaces for any future/unlisted upgradeable room
+            string compactEngine = RoomUpgradePolicy.NormalizeCompact(engineName);
             var ints = fsm.FsmVariables.IntVariables;
             if (ints == null) return 0;
             for (int i = 0; i < ints.Length; i++)
             {
                 var iv = ints[i];
                 if (iv == null || !iv.Name.StartsWith("Upgrade ", StringComparison.OrdinalIgnoreCase)) continue;
-                string suffix = iv.Name.Substring(8).Trim();
-                if (engineName.StartsWith(suffix, StringComparison.OrdinalIgnoreCase) ||
-                    suffix.Equals(engineName, StringComparison.OrdinalIgnoreCase))
+                string suffix = RoomUpgradePolicy.NormalizeCompact(iv.Name.Substring(8));
+                if (string.IsNullOrEmpty(suffix)) continue;
+                if (compactEngine.StartsWith(suffix, StringComparison.OrdinalIgnoreCase) ||
+                    suffix.Equals(compactEngine, StringComparison.OrdinalIgnoreCase))
                 {
                     return iv.Value;
                 }
@@ -324,6 +333,78 @@ namespace YggBpQuickSave.Engine
                 return "ORANGE LABEL";
 
             return "BLUE LABEL";
+        }
+    }
+
+    /// <summary>
+    /// Pure, unit-testable mapping from vanilla Room Engine names to their exact
+    /// /Global Persitent Manager "Upgrade *" FsmInt names (including vanilla spelling quirks
+    /// like "Upgrade Billiard", "Upgrade Mailroom", and "Upgrade Sparerroom").
+    /// </summary>
+    public static class RoomUpgradePolicy
+    {
+        public static string ResolveUpgradeIntVarName(string engineOrRoomName)
+        {
+            if (string.IsNullOrWhiteSpace(engineOrRoomName)) return null;
+            string upper = engineOrRoomName.Trim().ToUpperInvariant();
+            switch (upper)
+            {
+                case "AQUARIUM": return "Upgrade Aquarium";
+                case "BILLIARD ROOM":
+                case "BILLIARD":
+                case "SPEAKEASY":
+                case "BREAK ROOM":
+                case "POOL HALL":
+                    return "Upgrade Billiard";
+                case "BOUDOIR": return "Upgrade Boudoir";
+                case "BUNK ROOM": return "Upgrade Bunk Room";
+                case "CLOISTER": return "Upgrade Cloister";
+                case "CLOSET":
+                case "HALLWAY CLOSET":
+                case "BEDROOM CLOSET":
+                case "EMPTY CLOSET":
+                    return "Upgrade Closet";
+                case "COURTYARD": return "Upgrade Courtyard";
+                case "GUEST BEDROOM":
+                case "GEIST BEDROOM":
+                case "GUESS BEDROOM":
+                case "QUEST BEDROOM":
+                    return "Upgrade Guest Bedroom";
+                case "HALLWAY": return "Upgrade Hallway";
+                case "MAIL ROOM":
+                case "MAILROOM":
+                    return "Upgrade Mailroom";
+                case "NOOK":
+                case "BREAKFAST NOOK":
+                case "READING NOOK":
+                    return "Upgrade Nook";
+                case "NURSERY":
+                case "NURSES STATION":
+                case "INDOOR NURSERY":
+                    return "Upgrade Nursery";
+                case "PARLOR":
+                case "FUNERAL PARLOR":
+                    return "Upgrade Parlor";
+                case "SPARE ROOM":
+                case "SPARE BEDROOM":
+                case "SPARE GREENROOM":
+                case "SPARE HALL":
+                case "SPARE MASTER BEDROOM":
+                case "SPARE FOYER":
+                case "SPARE SECRET PASSAGE":
+                case "SERVANT'S SPARE QUARTERS":
+                case "HER LADYSHIP'S SPARE ROOM":
+                    return "Upgrade Sparerroom";
+                case "STOREROOM": return "Upgrade Storeroom";
+                default:
+                    return null;
+            }
+        }
+
+        public static string NormalizeCompact(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace(" ", string.Empty).Replace("-", string.Empty).Trim();
         }
     }
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Text.Json;
 using YggBpQuickSave.Api;
 using YggBpQuickSave.Engine;
+using YggBpQuickSave.Overrides;
 using YggBpQuickSave.Schema;
 using YggBpQuickSave.UI;
 using YggBpQuickSave.Utils;
@@ -49,6 +50,9 @@ namespace YggBpQuickSave.Tests
             TestDoorRestorePolicy();
             TestOuterRoomPolicy();
             TestBlessingRestorePolicy();
+            TestShopStockPolicy();
+            TestRoomUpgradePolicy();
+            TestDeepPickupAndDoorLeafRoundTrip();
 
             Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
             return _failed == 0 ? 0 : 1;
@@ -797,6 +801,107 @@ namespace YggBpQuickSave.Tests
             Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("") == "None", "Empty -> None enum");
             Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("High Roller") == "HighRoller", "High Roller -> HighRoller enum");
             Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("Berry Picker") == "BerryPicker", "Berry Picker -> BerryPicker enum");
+        }
+
+        private static void TestShopStockPolicy()
+        {
+            Console.WriteLine("\n[TestShopStockPolicy]");
+
+            Assert(ShopStockPolicy.IsShopEngine("COMMISSARY"), "COMMISSARY recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("KITCHEN"), "KITCHEN recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("GIFT SHOP"), "GIFT SHOP recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("SHOWROOM"), "SHOWROOM recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("BOOKSHOP"), "BOOKSHOP recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("LOCKSMITH"), "LOCKSMITH recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("THE ARMORY"), "THE ARMORY recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("ARMORY"), "Legacy ARMORY recognized as shop");
+            Assert(ShopStockPolicy.IsShopEngine("TRADING POST"), "TRADING POST recognized as shop");
+            Assert(!ShopStockPolicy.IsShopEngine("BEDROOM"), "BEDROOM is NOT a shop");
+
+            Assert(ShopStockPolicy.IsShopCounterColliderName("Click Commissary Collider"), "Click Commissary Collider matched");
+            Assert(ShopStockPolicy.IsShopCounterColliderName("Click Kitchen Collider"), "Click Kitchen Collider matched");
+            Assert(ShopStockPolicy.IsShopCounterColliderName("Click Trading Post Collider"), "Click Trading Post Collider matched");
+            Assert(ShopStockPolicy.IsShopCounterColliderName("Showroom Collider"), "Showroom Collider matched");
+            Assert(!ShopStockPolicy.IsShopCounterColliderName("Door Collider"), "Door Collider not matched");
+        }
+
+        private static void TestRoomUpgradePolicy()
+        {
+            Console.WriteLine("\n[TestRoomUpgradePolicy]");
+
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("BILLIARD ROOM") == "Upgrade Billiard", "BILLIARD ROOM -> Upgrade Billiard");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("Speakeasy") == "Upgrade Billiard", "Speakeasy -> Upgrade Billiard");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("MAIL ROOM") == "Upgrade Mailroom", "MAIL ROOM -> Upgrade Mailroom");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("SPARE ROOM") == "Upgrade Sparerroom", "SPARE ROOM -> Upgrade Sparerroom");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("Spare Bedroom") == "Upgrade Sparerroom", "Spare Bedroom -> Upgrade Sparerroom");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("PARLOR") == "Upgrade Parlor", "PARLOR -> Upgrade Parlor");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("Funeral Parlor") == "Upgrade Parlor", "Funeral Parlor -> Upgrade Parlor");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("NOOK") == "Upgrade Nook", "NOOK -> Upgrade Nook");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("Breakfast Nook") == "Upgrade Nook", "Breakfast Nook -> Upgrade Nook");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("GUEST BEDROOM") == "Upgrade Guest Bedroom", "GUEST BEDROOM -> Upgrade Guest Bedroom");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("Geist Bedroom") == "Upgrade Guest Bedroom", "Geist Bedroom -> Upgrade Guest Bedroom");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("CLOISTER") == "Upgrade Cloister", "CLOISTER -> Upgrade Cloister");
+            Assert(RoomUpgradePolicy.ResolveUpgradeIntVarName("DEN") == null, "Non-upgradeable DEN -> null");
+        }
+
+        private static void TestDeepPickupAndDoorLeafRoundTrip()
+        {
+            Console.WriteLine("\n[TestDeepPickupAndDoorLeafRoundTrip]");
+
+            // Non-standard door containers & leaf policies
+            Assert(Array.IndexOf(DoorRestorePolicy.DoorContainerCandidates, "_GAMEPLAY/_Doors") >= 0, "Dovecote _GAMEPLAY/_Doors included");
+            Assert(Array.IndexOf(DoorRestorePolicy.DoorContainerCandidates, "_GAMEPLAY/Y DOORS B") >= 0, "Vestibule _GAMEPLAY/Y DOORS B included");
+            Assert(Array.IndexOf(DoorRestorePolicy.DoorContainerCandidates, "GamePlay/DOORS") >= 0, "Room 8 GamePlay/DOORS included");
+            Assert(Array.IndexOf(DoorRestorePolicy.KnownDoorLeafChildNames, "Basic Door A") >= 0, "Basic Door A in KnownDoorLeafChildNames");
+            Assert(Array.IndexOf(DoorRestorePolicy.KnownDoorLeafChildNames, "Industrial Door") >= 0, "Industrial Door in KnownDoorLeafChildNames");
+            Assert(DoorRestorePolicy.IsDoorLeafCandidateName("Basic Door C"), "Basic Door C is door leaf candidate");
+            Assert(!DoorRestorePolicy.IsDoorLeafCandidateName("Security Door"), "Security Door excluded from regular leaf candidates");
+
+            // IsSavedOpenDoor covers State 7, State 9, unlocked Unfreeze, and rotated leaves
+            Assert(DoorRestorePolicy.IsSavedOpenDoor(new DoorSnapshot { ActiveSelf = true, ActiveState = "State 7" }), "State 7 is open");
+            Assert(DoorRestorePolicy.IsSavedOpenDoor(new DoorSnapshot { ActiveSelf = true, ActiveState = "State 9" }), "State 9 is open");
+            Assert(DoorRestorePolicy.IsSavedOpenDoor(new DoorSnapshot { ActiveSelf = true, ActiveState = "Unfreeze", Locked = false }), "Unlocked Unfreeze is open");
+            Assert(!DoorRestorePolicy.IsSavedOpenDoor(new DoorSnapshot { ActiveSelf = true, ActiveState = "Unfreeze", Locked = true }), "Locked Unfreeze is not open");
+            Assert(DoorRestorePolicy.IsSavedOpenDoor(new DoorSnapshot { ActiveSelf = true, ActiveState = "Wait 2", DoorQuadsLocalRot = new QuatDto { X = 0, Y = 0.7f, Z = 0, W = 0.7f }, DoorLeafName = "Basic Door A" }),
+                "Rotated Basic Door A leaf counts as open");
+
+            // PickupSnapshot deep subtree & DoorSnapshot.DoorLeafName JSON round-trip
+            var doc = new QuickSaveDocument();
+            doc.WorldPickups.Add(new PickupSnapshot
+            {
+                Name = "TRUNK",
+                ChildActives = new Dictionary<string, bool> { ["Trunk Code"] = true, ["Trunk Code/Clicl Blocker"] = true },
+                DescendantFsms = new Dictionary<string, FsmObjectSnapshot>
+                {
+                    ["Trunk Code"] = new FsmObjectSnapshot
+                    {
+                        Path = "/__SYSTEM/Pickup Spawn Pools/TRUNK(Clone)/Trunk Code",
+                        Fsms = new List<FsmComponentSnapshot> { new FsmComponentSnapshot { FsmName = "FSM", ActiveState = "Opened" } }
+                    }
+                },
+                ChildLocalRotations = new Dictionary<string, QuatDto>
+                {
+                    ["Trunk Code/broken_trunk_rig"] = new QuatDto { X = 0.5f, Y = 0f, Z = 0f, W = 0.866f }
+                }
+            });
+            doc.Layout.Rooms.Add(new SavedRoomSnapshot
+            {
+                Key = "C2#0",
+                Name = "Vestibule",
+                Doors = new List<DoorSnapshot>
+                {
+                    new DoorSnapshot { Name = "N Door", ActiveSelf = true, ActiveState = "State 7", DoorLeafName = "Door Y A" }
+                }
+            });
+
+            string json = JsonSerializer.Serialize(doc, QuickSaveJson.Options);
+            var back = JsonSerializer.Deserialize<QuickSaveDocument>(json, QuickSaveJson.Options);
+            Assert(back?.WorldPickups?.Count == 1 && back.WorldPickups[0].DescendantFsms?.ContainsKey("Trunk Code") == true,
+                "PickupSnapshot DescendantFsms round-trips cleanly");
+            Assert(back.WorldPickups[0].ChildLocalRotations?.ContainsKey("Trunk Code/broken_trunk_rig") == true,
+                "PickupSnapshot ChildLocalRotations round-trips cleanly");
+            Assert(back.Layout?.Rooms?.Count == 1 && back.Layout.Rooms[0].Doors?[0].DoorLeafName == "Door Y A",
+                "DoorSnapshot.DoorLeafName round-trips cleanly");
         }
     }
 }

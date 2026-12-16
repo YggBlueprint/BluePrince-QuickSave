@@ -377,6 +377,10 @@ namespace YggBpQuickSave
                 {
                     Logger.Warning($"[Layout] RegisterOuterNormalRoom warning for '{saved.Name}': {ex.Message}");
                 }
+
+                // Neutralize interior Door Code 0.4s Wait timers on Monk-blessed Standard Outer Rooms
+                // so fresh prefabs don't run Manor CHECK DOORS against out-of-bounds West Path coordinates.
+                InitializeOuterRoomDoorsImmediate(saved, roomGo);
             }
             else
             {
@@ -434,7 +438,9 @@ namespace YggBpQuickSave
             int expectedLayer = tileFsm?.FsmVariables?.FindFsmInt("TileLayer")?.Value ?? 0;
 
             // 1. Refresh letter-pair painting puzzle FSMs (_GAMEPLAY/ART, ART L1, L1 - ART, L3 ART, etc.)
-            Transform gp = roomGo.transform.Find("_GAMEPLAY") ?? roomGo.transform.Find("_GAMEPLAY ");
+            Transform gp = roomGo.transform.Find("_GAMEPLAY")
+                ?? roomGo.transform.Find("_GAMEPLAY ")
+                ?? roomGo.transform.Find("GamePlay");
             if (gp != null)
             {
                 for (int i = 0; i < gp.childCount; i++)
@@ -501,6 +507,19 @@ namespace YggBpQuickSave
             var gpm = SceneCache.GlobalPersistentGo;
             var fsm = FsmHelper.FindFsm(gpm);
             if (fsm == null || fsm.FsmVariables == null) return;
+
+            string canonicalVar = RoomUpgradePolicy.ResolveUpgradeIntVarName(saved.EngineName)
+                ?? RoomUpgradePolicy.ResolveUpgradeIntVarName(saved.Name)
+                ?? RoomUpgradePolicy.ResolveUpgradeIntVarName(saved.PrefabName);
+            if (!string.IsNullOrEmpty(canonicalVar))
+            {
+                var exact = fsm.FsmVariables.FindFsmInt(canonicalVar);
+                if (exact != null)
+                {
+                    exact.Value = saved.UpgradeLevelAtDraft;
+                    return;
+                }
+            }
 
             string[] candidates =
             {
@@ -913,9 +932,12 @@ namespace YggBpQuickSave
                 if (secDoorTf != null && secDoorTf.gameObject.activeSelf)
                     snap.Security = true;
 
-                var quads = doorCodeTf != null ? doorCodeTf.Find("Door Quads") : null;
-                if (quads != null && Quaternion.Angle(quads.localRotation, Quaternion.identity) > 2.0f)
-                    snap.DoorQuadsLocalRot = new QuatDto(quads.localRotation);
+                var leafTf = FindDoorLeafChild(doorCodeTf, preferredName: null);
+                if (leafTf != null && Quaternion.Angle(leafTf.localRotation, Quaternion.identity) > 2.0f)
+                {
+                    snap.DoorQuadsLocalRot = new QuatDto(leafTf.localRotation);
+                    snap.DoorLeafName = leafTf.name;
+                }
 
                 list.Add(snap);
             }
@@ -1059,8 +1081,55 @@ namespace YggBpQuickSave
 
                 if (!isSecurity && snap?.DoorQuadsLocalRot != null)
                 {
-                    var quads = doorCodeTf.Find("Door Quads");
-                    if (quads != null) quads.localRotation = snap.DoorQuadsLocalRot.ToQuaternion();
+                    var leafTf = FindDoorLeafChild(doorCodeTf, snap.DoorLeafName);
+                    if (leafTf != null) leafTf.localRotation = snap.DoorQuadsLocalRot.ToQuaternion();
+                }
+            }
+        }
+
+        private static void InitializeOuterRoomDoorsImmediate(SavedRoomSnapshot saved, GameObject roomGo)
+        {
+            var doorsContainer = FindDoorsContainer(roomGo.transform);
+            if (doorsContainer == null || doorsContainer.childCount == 0) return;
+
+            Dictionary<string, DoorSnapshot> savedByName = null;
+            if (saved?.Doors != null)
+            {
+                savedByName = new Dictionary<string, DoorSnapshot>(saved.Doors.Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < saved.Doors.Count; i++)
+                    if (saved.Doors[i] != null && !string.IsNullOrEmpty(saved.Doors[i].Name))
+                        savedByName[saved.Doors[i].Name] = saved.Doors[i];
+            }
+
+            for (int i = 0; i < doorsContainer.childCount; i++)
+            {
+                var doorTf = doorsContainer.GetChild(i);
+                if (doorTf == null) continue;
+
+                DoorSnapshot snap = null;
+                bool hasSnap = savedByName != null && savedByName.TryGetValue(doorTf.name, out snap);
+
+                if (savedByName != null && (!hasSnap || !snap.ActiveSelf))
+                {
+                    doorTf.gameObject.SetActive(false);
+                    continue;
+                }
+
+                var doorCodeTf = doorTf.Find("Door Code");
+                var fsm = doorCodeTf != null ? FsmHelper.FindFsm(doorCodeTf.gameObject) : null;
+                if (fsm == null) continue;
+
+                bool isSecurity = DoorRestorePolicy.IsSecurityDoor(snap);
+                var secDoorTf = FindSecurityDoorChild(doorCodeTf);
+                SyncSecurityDoorVisuals(doorCodeTf, secDoorTf, isSecurity);
+
+                string targetState = DoorRestorePolicy.ResolveTargetState(snap, isSecurity);
+                FsmSnapshotter.RestoreFsmStateSafe(fsm, targetState);
+
+                if (!isSecurity && snap?.DoorQuadsLocalRot != null)
+                {
+                    var leafTf = FindDoorLeafChild(doorCodeTf, snap.DoorLeafName);
+                    if (leafTf != null) leafTf.localRotation = snap.DoorQuadsLocalRot.ToQuaternion();
                 }
             }
         }
@@ -1095,7 +1164,7 @@ namespace YggBpQuickSave
             {
                 var d = saved.Doors[i];
                 if (d != null && string.Equals(d.Name, doorName, StringComparison.OrdinalIgnoreCase))
-                    return d.ActiveSelf && (d.DoorQuadsLocalRot != null || string.Equals(d.ActiveState, "State 7", StringComparison.Ordinal));
+                    return DoorRestorePolicy.IsSavedOpenDoor(d);
             }
             return false;
         }
@@ -1317,10 +1386,58 @@ namespace YggBpQuickSave
             return null;
         }
 
+        private static Transform FindDoorLeafChild(Transform doorCodeTf, string preferredName)
+        {
+            if (doorCodeTf == null) return null;
+            if (!string.IsNullOrEmpty(preferredName))
+            {
+                var exact = doorCodeTf.Find(preferredName);
+                if (exact != null) return exact;
+            }
+
+            // Check all known vanilla non-Security door leaf child names before falling back
+            for (int i = 0; i < DoorRestorePolicy.KnownDoorLeafChildNames.Length; i++)
+            {
+                var ch = doorCodeTf.Find(DoorRestorePolicy.KnownDoorLeafChildNames[i]);
+                if (ch != null) return ch;
+            }
+
+            for (int i = 0; i < doorCodeTf.childCount; i++)
+            {
+                var ch = doorCodeTf.GetChild(i);
+                if (ch != null && DoorRestorePolicy.IsDoorLeafCandidateName(ch.name))
+                    return ch;
+            }
+            return null;
+        }
+
         private static Transform FindDoorsContainer(Transform roomRoot)
         {
-            return roomRoot.Find("_GAMEPLAY/_DOORS")
-                ?? roomRoot.Find("_GAMEPLAY /_DOORS");
+            if (roomRoot == null) return null;
+
+            for (int i = 0; i < DoorRestorePolicy.DoorContainerCandidates.Length; i++)
+            {
+                var found = roomRoot.Find(DoorRestorePolicy.DoorContainerCandidates[i]);
+                if (found != null) return found;
+            }
+
+            // Fallback scan for any room with a non-standard gameplay/doors container holding Door Code children
+            Transform gp = roomRoot.Find("_GAMEPLAY")
+                ?? roomRoot.Find("_GAMEPLAY ")
+                ?? roomRoot.Find("GamePlay");
+            if (gp != null)
+            {
+                for (int i = 0; i < gp.childCount; i++)
+                {
+                    var ch = gp.GetChild(i);
+                    if (ch == null) continue;
+                    if (ch.name.IndexOf("door", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (ch.childCount > 0 && ch.GetChild(0)?.Find("Door Code") != null)
+                        return ch;
+                }
+            }
+
+            return null;
         }
 
         private static string MakeCanonicalEdgeKey(Column c1, Rank r1, Column c2, Rank r2)
@@ -1356,10 +1473,49 @@ namespace YggBpQuickSave
     }
 
     /// <summary>
-    /// Pure, unit-testable restoration policy for Door Code FSM resting states and Security Door child visibility.
+    /// Pure, unit-testable restoration policy for Door Code FSM resting states, non-standard door
+    /// container paths (Vestibule, Room 8, Dovecote), open door leaf matching, and Security Door visibility.
     /// </summary>
     public static class DoorRestorePolicy
     {
+        public static readonly string[] DoorContainerCandidates =
+        {
+            "_GAMEPLAY/_DOORS",
+            "_GAMEPLAY /_DOORS",
+            "_GAMEPLAY/_Doors",    // Dovecote
+            "_GAMEPLAY/Y DOORS B", // Vestibule
+            "GamePlay/DOORS"       // Room 8
+        };
+
+        public static readonly string[] KnownDoorLeafChildNames =
+        {
+            "Door Quads",
+            "Basic Door A",
+            "Basic Door C",
+            "Industrial Door",
+            "Industrial Door B",
+            "PumpRoom Door",
+            "Door Oval",
+            "Door Y A"
+        };
+
+        public static bool IsDoorLeafCandidateName(string childName)
+        {
+            if (string.IsNullOrWhiteSpace(childName)) return false;
+            return !string.Equals(childName, "Security Door", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsSavedOpenDoor(DoorSnapshot snap)
+        {
+            if (snap == null || !snap.ActiveSelf) return false;
+            if (snap.DoorQuadsLocalRot != null) return true;
+            if (string.IsNullOrEmpty(snap.ActiveState)) return false;
+
+            return string.Equals(snap.ActiveState, "State 7", StringComparison.Ordinal)
+                || string.Equals(snap.ActiveState, "State 9", StringComparison.Ordinal)
+                || (!snap.Locked && string.Equals(snap.ActiveState, "Unfreeze", StringComparison.Ordinal));
+        }
+
         public static bool IsSecurityDoor(DoorSnapshot snap)
         {
             if (snap == null) return false;

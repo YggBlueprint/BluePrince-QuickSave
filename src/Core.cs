@@ -9,12 +9,13 @@ using YggBpQuickSave.Config;
 using YggBpQuickSave.DebugUtils;
 #endif
 using YggBpQuickSave.Engine;
+using YggBpQuickSave.Overrides;
 using YggBpQuickSave.UI;
 using YggBpQuickSave.Utils;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-[assembly: MelonInfo(typeof(YggBpQuickSave.Core), "YggBp-QuickSave", "0.9.0", "YggBlueprint", null)]
+[assembly: MelonInfo(typeof(YggBpQuickSave.Core), "YggBp-QuickSave", "0.92", "YggBlueprint", null)]
 [assembly: MelonGame("Dogubomb", "BLUE PRINCE")]
 
 namespace YggBpQuickSave
@@ -37,7 +38,7 @@ namespace YggBpQuickSave
             _harmony.PatchAll(typeof(FsmEnterStatePatch));
             _harmony.PatchAll(typeof(FsmProcessEventPatch));
 
-            Logger.Msg("YggBp-QuickSave v0.9.0 initialized.");
+            Logger.Msg("YggBp-QuickSave v0.92 initialized.");
         }
 
         public override void OnSceneWasInitialized(int buildIndex, string sceneName)
@@ -49,6 +50,7 @@ namespace YggBpQuickSave
             DraftVariantTracker.Reset();
             SceneBaselineTracker.Reset();
             WorldStreamingManager.Reset();
+            RoomEngineStateOverride.ResetBaseline();
             ExplorationUiGuard.CancelWatchdog();
             LoadScreenMask.Hide();
 
@@ -77,6 +79,7 @@ namespace YggBpQuickSave
                         InGameMenuManager.OnDayBootComplete();
                         SceneBaselineTracker.CaptureInitialWorldBaselines();
                         WorldStreamingManager.CaptureBaseline();
+                        RoomEngineStateOverride.CaptureBaseline();
 
                         if (MainMenuManager.ShouldLoadQuicksave)
                         {
@@ -109,6 +112,7 @@ namespace YggBpQuickSave
             FsmHookManager.OnSceneUnloaded();
             SceneCache.Reset();
             WorldStreamingManager.Reset();
+            RoomEngineStateOverride.ResetBaseline();
             ExplorationUiGuard.CancelWatchdog();
             LoadScreenMask.Hide();
 

@@ -88,7 +88,7 @@ namespace YggBpQuickSave.Schema
         public int CurrentDay { get; set; }
         public string SavedUtc { get; set; } = string.Empty;
         public string GameVersion { get; set; } = string.Empty;
-        public string QuickSaveVersion { get; set; } = "0.9.0";
+        public string QuickSaveVersion { get; set; } = "0.92";
         public Dictionary<string, string> ActiveMods { get; set; } = new Dictionary<string, string>();
         public List<string> RequiredRoomMods { get; set; } = new List<string>();
     }
@@ -180,6 +180,7 @@ namespace YggBpQuickSave.Schema
         public bool PickTried { get; set; }
         public string LockedEnginePath { get; set; }
         public QuatDto DoorQuadsLocalRot { get; set; }
+        public string DoorLeafName { get; set; }
     }
 
     public sealed class InventorySnapshot
@@ -257,6 +258,8 @@ namespace YggBpQuickSave.Schema
         public Vec3Dto Rotation { get; set; } = new Vec3Dto();
         public string FsmState { get; set; }
         public Dictionary<string, bool> ChildActives { get; set; }
+        public Dictionary<string, FsmObjectSnapshot> DescendantFsms { get; set; }
+        public Dictionary<string, QuatDto> ChildLocalRotations { get; set; }
     }
 
     public sealed class HierarchyDiffSnapshot

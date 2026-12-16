@@ -185,7 +185,10 @@ namespace YggBpQuickSave.Engine
                 return true;
 
             if (relPath.Contains("_DOORS/") || relPath.EndsWith("/_DOORS", StringComparison.Ordinal) ||
-                relPath.Equals("_DOORS", StringComparison.Ordinal))
+                relPath.Equals("_DOORS", StringComparison.Ordinal) ||
+                relPath.Contains("_Doors/") || relPath.EndsWith("/_Doors", StringComparison.Ordinal) ||
+                relPath.Contains("Y DOORS B/") || relPath.EndsWith("/Y DOORS B", StringComparison.Ordinal) ||
+                relPath.Contains("GamePlay/DOORS/") || relPath.EndsWith("GamePlay/DOORS", StringComparison.Ordinal))
                 return true;
 
             if (relPath.StartsWith("A&A Culling", StringComparison.Ordinal))

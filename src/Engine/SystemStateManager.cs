@@ -30,13 +30,36 @@ namespace YggBpQuickSave.Engine
             "/DAY/GAME CLOCK",
             "/DAY/TIMELOCK CODE",
             "/DAY/V BOOL",
+            "/DAY/V BOOL/Number of Rooms",
             "/DAY/DARE ENGINE",
+            "/DAY/DARE ENGINE/SHOP COUNT",
+            "/DAY/DARE ENGINE/Wait for Free",
             "/DAY/BLESSING SET",
             "/DAY/SAVE SYSTEM",
             "/DAY/SAVE SYSTEM/StatsLogger/End of Day Data",
             "/__SYSTEM/THE DRAFT/PLAN MANAGEMENT",
             "/__SYSTEM/THE DRAFT/anchor/DRAFT UI",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/PICK BERRY/CLICK fsm",
             "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/DICE (slot x)/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/REDRAW CLASS/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/REDRAW ROOK/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/REDRAW CROWN/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/REDRAW STUDY/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/REDRAW DRAWING/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/INKWELL/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/KNIGHTS SHIELD/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/CHRONOGRAPH/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/DOVECOTE/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/ROTUNDA/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/ORNATE COMPASS/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/Drafting Ability Objects/DANCER/CLICK fsm",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/ROOK SWINGS",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/STUDY BOOKS",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/Pencil Holder",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/Knights Shield",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/BERRIES",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/Ornate Compass object",
+            "/__SYSTEM/THE DRAFT/anchor/DRAFT UI/Drafting Actions/DRAFTING OBJECTS/POWERED ELECTROMAGNET",
             "/__SYSTEM/THE GRID",
             "/__SYSTEM/Luck Calculator",
             "/__SYSTEM/STOPWATCH controller",
@@ -92,7 +115,9 @@ namespace YggBpQuickSave.Engine
             "/__SYSTEM/HUD/Monk Art Curse",
             "/__SYSTEM/LAB Experiments/40s TIMER",
             "/__SYSTEM/STOPWATCH controller/Stopwatch Check",
-            "/DAY/DARE ENGINE"
+            "/DAY/DARE ENGINE",
+            "/DAY/DARE ENGINE/Wait for Free",
+            "/DAY/V BOOL/Number of Rooms"
         };
 
         public static void CaptureAll(QuickSaveDocument doc)
@@ -138,9 +163,10 @@ namespace YggBpQuickSave.Engine
                 RestoreKeyIfPresent(kv.Key, doc, ref restored);
             }
 
-            // Refresh HUD counters, icon visibility, Shrine Blessing/Curse Blueprint UI, and TMP text cleanly
+            // Refresh HUD counters, icon visibility, Shrine Blessing/Curse & Blueprint sub-panels, and TMP text cleanly
             SyncHudDisplay(doc);
             SyncBlessingAndCurseUi();
+            SyncBlueprintSubPanels();
             RestoreStatsLogger(doc);
 
             Logger.Msg($"[SystemState] Restored {restored} system FSM/proxy objects.");
@@ -675,6 +701,82 @@ namespace YggBpQuickSave.Engine
                     prop.SetValue(sl.CurrentDayStats, parsed);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Refreshes Blueprint (Tab) sub-panels whose native FSMs only run on day boot (Begin at ZERO STAR),
+        /// so mid-day unlocks (Permanent Additions, Chess Power, Red Envelopes, Sanctum Sigils, Dare Letter)
+        /// stay visible on the Blueprint screen immediately after QuickLoad.
+        /// </summary>
+        public static void SyncBlueprintSubPanels()
+        {
+            try
+            {
+                // 1. PERMANENT ADDITIONS (Orchard, Gemstone Cavern, Grotto, West Gate, Satellite Dish, Blue Tents)
+                bool anyPermanent =
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "Apple Orchard Open") ?? false) ||
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "Gemstone Cavern Open") ?? false) ||
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "Grotto Open") ?? false) ||
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "West Gate Open") ?? false) ||
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "DATA PACKET") ?? false) ||
+                    (FsmHelper.GetFsmBool("/Global Persitent Manager", "blue tents") ?? false);
+
+                var permGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /PERMANENT ADDITIONS", useCache: false);
+                if (permGo != null)
+                {
+                    if (anyPermanent && !permGo.activeSelf)
+                        permGo.SetActive(true);
+                    if (permGo.activeSelf)
+                        FsmHelper.FindFsm(permGo)?.SendEvent("Begin");
+                }
+
+                // 2. CHESS (ROOK / PAWN / BISHOP / KNIGHT / QUEEN / KING)
+                var chessGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /CHESS", useCache: false);
+                if (chessGo != null)
+                {
+                    string[] pieces = { "ROOK", "PAWN", "BISHOP", "KNIGHT", "QUEEN", "KING" };
+                    for (int i = 0; i < pieces.Length; i++)
+                    {
+                        var p = chessGo.transform.Find(pieces[i]);
+                        if (p != null && p.gameObject.activeSelf)
+                            p.gameObject.SetActive(false);
+                    }
+                    FsmHelper.FindFsm(chessGo)?.SendEvent("Begin");
+                }
+
+                // 3. RED ENVELOPES (Envelope 1..7)
+                var envGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /RED ENVELOPES", useCache: false);
+                if (envGo != null)
+                {
+                    for (int i = 1; i <= 7; i++)
+                    {
+                        var e = envGo.transform.Find($"Envelope {i}");
+                        if (e != null && e.gameObject.activeSelf)
+                            e.gameObject.SetActive(false);
+                    }
+                    FsmHelper.FindFsm(envGo)?.SendEvent("Begin");
+                }
+
+                // 4. SIGILS (8 Sanctum Sigils — State 1 clears children and checks all 8 Global Persistent bools)
+                var sigilsGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /SIGILS", useCache: false);
+                var sigilsFsm = FsmHelper.FindFsm(sigilsGo);
+                if (sigilsFsm?.Fsm != null)
+                {
+                    if (sigilsFsm.Fsm.GetState("State 1") != null)
+                        sigilsFsm.Fsm.SetState("State 1");
+                    else
+                        sigilsFsm.SendEvent("Begin");
+                }
+
+                // 5. DARES (Dare Mode / Dare Letter Read)
+                var daresGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /DARES", useCache: false);
+                if (daresGo != null)
+                    FsmHelper.FindFsm(daresGo)?.SendEvent("Update");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[SystemState] SyncBlueprintSubPanels warning: {ex.Message}");
+            }
         }
     }
 
