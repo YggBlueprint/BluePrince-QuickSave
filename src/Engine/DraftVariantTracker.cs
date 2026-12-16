@@ -115,6 +115,8 @@ namespace YggBpQuickSave.Engine
 
         private static void ScanContainer(Transform container, bool isLiveDraft)
         {
+            GameObject standaloneRoomGo = GetStandaloneDoorCodeRoom();
+
             int count = container.childCount;
             for (int i = 0; i < count; i++)
             {
@@ -127,7 +129,8 @@ namespace YggBpQuickSave.Engine
                 int id = child.gameObject.GetInstanceID();
                 if (_byInstanceId.ContainsKey(id)) continue;
 
-                bool isOuter = Vector3.Distance(child.position, OuterRoomAnchor) < 3.0f;
+                bool isOuter = (standaloneRoomGo != null && child.gameObject == standaloneRoomGo)
+                    || OuterRoomPolicy.IsOuterRoomPosition(child.position);
                 ManorPosition mp = isOuter ? default : ManorExtensions.FromWorldPosition(child.position);
                 if (!isOuter && !mp.IsValid) continue;
 
@@ -230,6 +233,97 @@ namespace YggBpQuickSave.Engine
                 }
             }
             return 0;
+        }
+
+        private static GameObject GetStandaloneDoorCodeRoom()
+        {
+            var doorCodeGo = SceneCache.FindByPath("/Standalone Rooms/Rustic Door/Rustic Door/Standalone Door Code");
+            var fsm = FsmHelper.FindFsm(doorCodeGo);
+            return fsm?.FsmVariables?.FindFsmGameObject("Room")?.Value;
+        }
+    }
+
+    /// <summary>
+    /// Pure, unit-testable policy for detecting West Path Outer Rooms across all 7 vanilla spawn anchors
+    /// (Root/Hovel/Toolshed, Shelter, Schoolhouse, Trading Post, Monk Standard Room, Shrine, Tomb),
+    /// resolving spawn anchors for retroactive save recovery, and mapping Outer Room Blueprint color tags.
+    /// </summary>
+    public static class OuterRoomPolicy
+    {
+        // All 7 live /Standalone Rooms/* spawn points lie in x in [-57..-33], y in [-3.7..-1.3], z in [9.6..27.9],
+        // whereas the 5x9 Manor grid occupies x in [15..55], y ~= 0, z in [15..95] and parked pools sit at y = -1000.
+        public static bool IsOuterRoomPosition(Vector3 pos)
+            => IsOuterRoomPosition(pos.x, pos.y, pos.z);
+
+        public static bool IsOuterRoomPosition(float x, float y, float z)
+        {
+            return x <= -15f && x >= -90f
+                && z >= -10f && z <= 55f
+                && y >= -20f && y <= 15f;
+        }
+
+        public static string ResolveSpawnAnchorName(string engineOrRoomName)
+        {
+            if (string.IsNullOrWhiteSpace(engineOrRoomName))
+                return "Root Hovel Shed Spawn";
+
+            string upper = engineOrRoomName.Trim().ToUpperInvariant();
+            switch (upper)
+            {
+                case "TOMB":
+                    return "Tomb Spwn";
+                case "BOMB SHELTER":
+                case "SHELTER":
+                    return "Bomb Shelter Spwn";
+                case "TRADING POST":
+                    return "Trading Post Spwn";
+                case "SHRINE":
+                    return "Shrine Spwn";
+                case "SCHOOLHOUSE":
+                    return "Schoolhouse Spwn";
+                case "ROOT CELLAR":
+                case "HOVEL":
+                case "TOOLSHED":
+                case "TOOL SHED":
+                    return "Root Hovel Shed Spawn";
+                default:
+                    // Monk-blessed standard Manor rooms drafted on the West Path spawn at Standard Room Spwn
+                    return "Standard Room Spwn";
+            }
+        }
+
+        public static string ResolveOuterColorLabelChildName(string roomTypeText)
+        {
+            if (string.IsNullOrWhiteSpace(roomTypeText))
+                return "BLUE LABEL";
+
+            if (roomTypeText.IndexOf("Blackprint", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Black", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "BLACK";
+
+            if (roomTypeText.IndexOf("Red Room", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Red", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "Red Label";
+
+            if (roomTypeText.IndexOf("Green Room", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Green", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "GREEN LABEL";
+
+            if (roomTypeText.IndexOf("Shop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Yellow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Gold", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "GOLD";
+
+            if (roomTypeText.IndexOf("Bedroom", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Violet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Purple", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "VIOLET LABEL";
+
+            if (roomTypeText.IndexOf("Hallway", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                roomTypeText.IndexOf("Orange", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "ORANGE LABEL";
+
+            return "BLUE LABEL";
         }
     }
 }

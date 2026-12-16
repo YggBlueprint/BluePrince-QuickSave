@@ -195,6 +195,7 @@ namespace YggBpQuickSave
 
             // Phase 1 (Layer 1): Direct room placement + native grid/map/door sync
             LoadScreenMask.UpdateStatus("Restoring manor layout...");
+            LayoutManager.TryRecoverOuterRoomFromWorldDiffs(doc);
             yield return LayoutManager.RestoreLayoutCoroutine(doc.Layout, ctx, placedRooms);
 
             // Phase 2 (Layer 2): Restore system FSMs, Global Persitent Manager, pools, 84 doors, clock, lab, inventory
@@ -238,6 +239,8 @@ namespace YggBpQuickSave
             {
                 PickupItemManager.Restore(doc);
                 HierarchyDiffEngine.RestoreAllDiffs(doc, placedRooms);
+                if (doc.Layout?.OuterRoom != null && placedRooms.TryGetValue(doc.Layout.OuterRoom.Key, out var outerGo))
+                    LayoutManager.EnsureOuterRoomPostLoad(doc.Layout.OuterRoom, outerGo);
                 OverrideRegistry.RestoreAll(doc, placedRooms);
                 QuickSaveApi.RestoreRoomInstances(doc, placedRooms);
                 QuickSaveApi.RestoreContributors(doc, ctx);

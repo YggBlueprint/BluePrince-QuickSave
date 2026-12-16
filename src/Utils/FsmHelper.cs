@@ -102,6 +102,32 @@ namespace YggBpQuickSave.Utils
             }
         }
 
+        public static bool SetFsmString(string goPath, string varName, string value)
+        {
+            try
+            {
+                var go = SceneCache.FindByPath(goPath);
+                if (go == null) return false;
+                var fsms = go.GetComponents<PlayMakerFSM>();
+                for (int i = 0; i < fsms.Length; i++)
+                {
+                    var fsm = fsms[i];
+                    if (fsm == null) continue;
+                    var v = fsm.FsmVariables.FindFsmString(varName);
+                    if (v != null)
+                    {
+                        v.Value = value ?? string.Empty;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool SetFsmInt(string goPath, string varName, int value, string[] sendEvents = null)
         {
             try

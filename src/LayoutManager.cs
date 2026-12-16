@@ -180,6 +180,10 @@ namespace YggBpQuickSave
                 }
             }
 
+            // Always clear stale Standalone Culling children unconditionally (covers both replacing an
+            // existing Outer Room and in-place QuickLoading back to an earlier save with OuterRoom == null).
+            ClearStaleStandaloneCullingChildren();
+
             // Restore Outer Room if drafted
             if (layout.OuterRoom != null)
             {
@@ -272,12 +276,21 @@ namespace YggBpQuickSave
             }
 
             // 2. Pooled instance matching exact PrefabName (preserves pre-upgrade vs post-upgrade variant!)
+            // For Outer Rooms, never reuse a gutted childCount == 0 pooled shell whose _CULLABLE was reparented
+            // into /Standalone Rooms/Standalone Culling during an earlier draft in the same session.
             bool fromPool = false;
             if (roomGo == null && !string.IsNullOrEmpty(saved.PrefabName) &&
                 existingPool.TryGetValue(saved.PrefabName, out var q) && q.Count > 0)
             {
-                roomGo = q.Dequeue();
-                fromPool = true;
+                while (q.Count > 0)
+                {
+                    var candidate = q.Dequeue();
+                    if (candidate == null) continue;
+                    if (saved.IsOuterRoom && candidate.transform.childCount == 0) continue;
+                    roomGo = candidate;
+                    fromPool = true;
+                    break;
+                }
             }
 
             // 3. Instantiate from Room Engine or canonical sharedassets2 prefab matching exact PrefabName
@@ -317,20 +330,30 @@ namespace YggBpQuickSave
             if (!saved.IsOuterRoom && tileGo != null)
                 RefreshRoomArtAndLights(roomGo, tileGo, forceRefresh: fromPool);
 
-            // Outer Rooms (Toolshed, Shrine, Shelter, Tomb, etc.) use EnvironmentPart for Addressables static meshes
+            // Outer Rooms (Toolshed, Shrine, Shelter, Tomb, Monk rooms, etc.) use EnvironmentPart for Addressables static meshes
             // and move _CULLABLE into /Standalone Rooms/Standalone Culling; stream meshes BEFORE TriggerRoomBegin!
             if (saved.IsOuterRoom)
             {
                 try
                 {
-                    var envPart = roomGo.GetComponent<EnvironmentPart>() ?? roomGo.GetComponentInChildren<EnvironmentPart>(true);
-                    if (envPart != null && !envPart.IsSet && !envPart.IsLoading)
+                    var envParts = roomGo.GetComponentsInChildren<EnvironmentPart>(true);
+                    if (envParts != null && envParts.Length > 0)
                     {
                         var mgr = AddressablesManager.Instance;
-                        if (mgr != null) mgr.SetEnvironmentMeshes(envPart);
-                        else envPart.SetEnvironmentMeshes();
+                        for (int epIdx = 0; epIdx < envParts.Length; epIdx++)
+                        {
+                            var ep = envParts[epIdx];
+                            if (ep == null || ep.IsSet || ep.IsLoading) continue;
+                            if (mgr != null) mgr.SetEnvironmentMeshes(ep);
+                            else ep.SetEnvironmentMeshes();
+                        }
                     }
                     FsmHelper.SendEvent("/Standalone Rooms/Standalone Culling", "activate");
+
+                    // Clear the pre-draft West Path dead-end blocker behind Rustic Door
+                    var outerDeadEnd = SceneCache.FindByPath("/TERRAIN/WEST SECTOR/N DeadEnd", useCache: false);
+                    if (outerDeadEnd != null && outerDeadEnd.activeSelf)
+                        outerDeadEnd.SetActive(false);
                 }
                 catch (Exception ex)
                 {
@@ -341,7 +364,21 @@ namespace YggBpQuickSave
             // Fire Begin so room light layers, Addressables meshes, and interior FSMs initialize
             RoomHelper.TriggerRoomBegin(roomGo);
 
-            if (!saved.IsOuterRoom)
+            if (saved.IsOuterRoom)
+            {
+                // Register Monk-blessed standard Manor rooms with GridManager's outer-room registry
+                try
+                {
+                    var roomComp = roomGo.GetComponent<Room>();
+                    if (roomComp != null)
+                        GridManager.Instance?.RegisterOuterNormalRoom(roomComp);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"[Layout] RegisterOuterNormalRoom warning for '{saved.Name}': {ex.Message}");
+                }
+            }
+            else
             {
                 // Immediately neutralize Door Code's 0.4s autodestruct race and populate exact TargetTile / lock state
                 InitializeRoomDoorsImmediate(saved, roomGo, occupancy);
@@ -557,7 +594,11 @@ namespace YggBpQuickSave
             for (int i = 0; i < placedList.Count; i++)
             {
                 var (saved, go) = placedList[i];
-                if (saved.IsOuterRoom) continue;
+                if (saved.IsOuterRoom)
+                {
+                    SyncOuterRoomMapTile(saved, go, enginesGo, roomsInHouseProxy);
+                    continue;
+                }
                 if (string.Equals(saved.Name, "Entrance Hall", StringComparison.OrdinalIgnoreCase)) continue;
 
                 var mp = new ManorPosition(saved.Rank, saved.Column);
@@ -616,6 +657,225 @@ namespace YggBpQuickSave
             }
         }
 
+        /// <summary>
+        /// Retroactive recovery for pre-fix QuickSaves where DraftVariantTracker's old 3 m radius missed
+        /// Shrine (7.9 m), Tomb (29.2 m), or Monk-blessed Standard Outer Rooms (6.6 m), leaving
+        /// doc.Layout.OuterRoom null even though WorldDiffs["/Standalone Rooms"] recorded Standalone Door Code.
+        /// </summary>
+        public static void TryRecoverOuterRoomFromWorldDiffs(QuickSaveDocument doc)
+        {
+            if (doc?.Layout == null || doc.Layout.OuterRoom != null) return;
+            if (doc.WorldDiffs == null || !doc.WorldDiffs.TryGetValue("/Standalone Rooms", out var standaloneDiff) || standaloneDiff?.Nodes == null)
+                return;
+
+            for (int i = 0; i < standaloneDiff.Nodes.Count; i++)
+            {
+                var nd = standaloneDiff.Nodes[i];
+                if (nd == null || !string.Equals(nd.RelPath, "Rustic Door/Rustic Door/Standalone Door Code", StringComparison.Ordinal))
+                    continue;
+                if (nd.FsmDiffs == null || nd.FsmDiffs.Count == 0)
+                    break;
+
+                var vars = nd.FsmDiffs[0]?.Variables;
+                if (vars == null) break;
+
+                bool outerDrafted = vars.TryGetValue("outer drafted", out var odVar) && odVar?.B == true;
+                if (!outerDrafted) break;
+
+                string roomName = vars.TryGetValue("Room Name", out var rnVar) ? rnVar?.S : null;
+                string enginePath = vars.TryGetValue("Room Engine", out var reVar) ? reVar?.S : null;
+                string engineName = null;
+                if (!string.IsNullOrEmpty(enginePath))
+                {
+                    int slash = enginePath.LastIndexOf('/');
+                    engineName = slash >= 0 ? enginePath.Substring(slash + 1) : enginePath;
+                }
+                if (string.IsNullOrEmpty(engineName) && !string.IsNullOrEmpty(roomName))
+                    engineName = DraftVariantTracker.ResolveEngineName(roomName);
+                if (string.IsNullOrEmpty(roomName) && !string.IsNullOrEmpty(engineName))
+                    roomName = engineName;
+                if (string.IsNullOrEmpty(roomName)) break;
+
+                string prefabName = roomName;
+                var engGo = SceneCache.FindByPath($"/__SYSTEM/The Room Engines/{engineName.ToUpperInvariant()}", useCache: false);
+                var engFsm = FsmHelper.FindFsm(engGo);
+                var engPrefab = engFsm?.FsmVariables?.FindFsmGameObject("Room Prefab")?.Value;
+                if (engPrefab != null && !string.IsNullOrEmpty(engPrefab.name))
+                    prefabName = DraftVariantTracker.StripCloneSuffix(engPrefab.name);
+
+                string anchorName = OuterRoomPolicy.ResolveSpawnAnchorName(engineName);
+                var anchorGo = SceneCache.FindByPath($"/Standalone Rooms/{anchorName}", useCache: false);
+                Vector3 pos = anchorGo != null ? anchorGo.transform.position : DraftVariantTracker.OuterRoomAnchor;
+                float yaw = anchorGo != null ? anchorGo.transform.eulerAngles.y : 124.2323f;
+
+                doc.Layout.OuterRoom = new SavedRoomSnapshot
+                {
+                    Key = "OUTER",
+                    Name = prefabName,
+                    EngineName = engineName.ToUpperInvariant(),
+                    PrefabName = prefabName,
+                    Column = Column.Unspecified,
+                    Rank = Rank.Unspecified,
+                    Rotation = ManorExtensions.ToRotation(yaw),
+                    IsOuterRoom = true,
+                    ExactPosition = new Vec3Dto(pos),
+                    ExactRotationY = yaw,
+                    DraftOrderIndex = doc.Layout.Rooms.Count
+                };
+
+                Logger.Msg($"[Layout] Recovered missing Outer Room '{prefabName}' (engine='{engineName}', anchor='{anchorName}') from Standalone Door Code diff.");
+                break;
+            }
+        }
+
+        /// <summary>
+        /// Post-Phase-3 Outer Room integrity pass: guarantees the West Path dead-end wall is cleared,
+        /// Rustic Door is swung open, Standalone Door Code references the live room, and the Blueprint
+        /// OUTER ROOM map tile displays the restored Outer Room's texture, hover metadata, and color tag.
+        /// </summary>
+        public static void EnsureOuterRoomPostLoad(SavedRoomSnapshot outerSaved, GameObject outerGo)
+        {
+            if (outerSaved == null || outerGo == null) return;
+
+            try
+            {
+                var outerDeadEnd = SceneCache.FindByPath("/TERRAIN/WEST SECTOR/N DeadEnd", useCache: false);
+                if (outerDeadEnd != null && outerDeadEnd.activeSelf)
+                    outerDeadEnd.SetActive(false);
+
+                // Ensure Rustic Door is swung open so the doorway into the restored Outer Room is always accessible
+                var rusticDoor = SceneCache.FindByPath("/Standalone Rooms/Rustic Door/Rustic Door", useCache: false);
+                if (rusticDoor != null && Quaternion.Angle(rusticDoor.transform.localRotation, Quaternion.identity) < 5.0f)
+                    rusticDoor.transform.localRotation = Quaternion.Euler(0f, 249f, 0f);
+
+                var enginesGo = SceneCache.RoomEnginesGo;
+                var roomsInHouseGo = SceneCache.FindByPath("/__SYSTEM/Room Lists/Rooms in House");
+                var roomsInHouseProxy = roomsInHouseGo != null ? roomsInHouseGo.GetComponent<PlayMakerArrayListProxy>() : null;
+                SyncOuterRoomMapTile(outerSaved, outerGo, enginesGo, roomsInHouseProxy);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[Layout] EnsureOuterRoomPostLoad warning for '{outerSaved.Name}': {ex.Message}");
+            }
+        }
+
+        private static void ClearStaleStandaloneCullingChildren()
+        {
+            var scGo = SceneCache.FindByPath("/Standalone Rooms/Standalone Culling", useCache: false);
+            if (scGo == null) return;
+            var scTf = scGo.transform;
+            for (int i = scTf.childCount - 1; i >= 0; i--)
+            {
+                var ch = scTf.GetChild(i);
+                if (ch == null) continue;
+                // Detach immediately because Unity Object.Destroy is deferred to end-of-frame;
+                // otherwise same-frame Find("_CULLABLE") or Standalone Culling 'activate' hits the stale child.
+                ch.gameObject.SetActive(false);
+                ch.SetParent(null, false);
+                UnityEngine.Object.Destroy(ch.gameObject);
+            }
+        }
+
+        private static void SyncOuterRoomMapTile(
+            SavedRoomSnapshot outerSaved,
+            GameObject outerGo,
+            GameObject enginesGo,
+            PlayMakerArrayListProxy roomsInHouseProxy)
+        {
+            if (outerSaved == null || enginesGo == null) return;
+
+            string engKey = (!string.IsNullOrEmpty(outerSaved.EngineName)
+                ? outerSaved.EngineName
+                : DraftVariantTracker.ResolveEngineName(outerSaved.Name)).ToUpperInvariant();
+            var engTf = enginesGo.transform.Find(engKey);
+            if (engTf == null && !string.IsNullOrEmpty(outerSaved.Name))
+            {
+                string fallbackKey = DraftVariantTracker.ResolveEngineName(outerSaved.Name).ToUpperInvariant();
+                engTf = enginesGo.transform.Find(fallbackKey);
+            }
+
+            var engFsm = engTf != null ? FsmHelper.FindFsm(engTf.gameObject) : null;
+            string displayName = engFsm?.FsmVariables?.FindFsmString("ROOM NAME")?.Value;
+            if (string.IsNullOrEmpty(displayName))
+                displayName = outerSaved.Name ?? string.Empty;
+
+            // 1. Update Blueprint Map OUTER ROOM tile (/UI OVERLAY CAM/MENU/Blue Print /Tile Hovers/OUTER ROOM)
+            var outerTileGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /Tile Hovers/OUTER ROOM", useCache: false);
+            if (outerTileGo != null)
+            {
+                var renderer = outerTileGo.GetComponent<MeshRenderer>();
+                if (renderer != null && engFsm?.FsmVariables != null)
+                {
+                    var tex = engFsm.FsmVariables.FindFsmTexture("NORTH")?.Value
+                        ?? engFsm.FsmVariables.FindFsmTexture("SOUTH")?.Value
+                        ?? engFsm.FsmVariables.FindFsmTexture("EAST")?.Value
+                        ?? engFsm.FsmVariables.FindFsmTexture("WEST")?.Value;
+                    if (tex != null)
+                        renderer.material.mainTexture = tex;
+                }
+
+                var tileFsm = FsmHelper.FindFsm(outerTileGo);
+                if (tileFsm?.FsmVariables != null)
+                {
+                    var rnVar = tileFsm.FsmVariables.FindFsmString("Room NAME")
+                        ?? tileFsm.FsmVariables.FindFsmString("ROOM NAME");
+                    if (rnVar != null) rnVar.Value = displayName;
+
+                    if (engTf != null)
+                        SetGoVar(tileFsm.FsmVariables, "Room Engine", engTf.gameObject);
+
+                    var outerFlag = tileFsm.FsmVariables.FindFsmBool("Outer Room");
+                    if (outerFlag != null) outerFlag.Value = true;
+                }
+
+                var outerSignTf = outerTileGo.transform.Find("OUTER SIGN");
+                if (outerSignTf != null && !outerSignTf.gameObject.activeSelf)
+                    outerSignTf.gameObject.SetActive(true);
+
+                // Sync room color badge under Mag Color/Color 2 (Blueprint/Blackprint/Green/Red/Gold/Violet/Orange)
+                var colorRoot = outerTileGo.transform.Find("Mag Color/Color 2");
+                if (colorRoot != null)
+                {
+                    string typeText = engFsm?.FsmVariables?.FindFsmString("TYPE")?.Value
+                        ?? engFsm?.FsmVariables?.FindFsmString("Type")?.Value
+                        ?? engFsm?.FsmVariables?.FindFsmString("type")?.Value;
+                    string targetLabel = OuterRoomPolicy.ResolveOuterColorLabelChildName(typeText);
+                    for (int c = 0; c < colorRoot.childCount; c++)
+                    {
+                        var ch = colorRoot.GetChild(c);
+                        if (ch == null) continue;
+                        bool match = string.Equals(ch.name, targetLabel, StringComparison.OrdinalIgnoreCase);
+                        if (ch.gameObject.activeSelf != match)
+                            ch.gameObject.SetActive(match);
+                    }
+                }
+            }
+
+            // 2. Keep Standalone Door Code bound to the live restored Outer Room instance
+            var doorCodeGo = SceneCache.FindByPath("/Standalone Rooms/Rustic Door/Rustic Door/Standalone Door Code", useCache: false);
+            var doorCodeFsm = FsmHelper.FindFsm(doorCodeGo);
+            if (doorCodeFsm?.FsmVariables != null)
+            {
+                if (outerGo != null) SetGoVar(doorCodeFsm.FsmVariables, "Room", outerGo);
+                if (engTf != null)
+                {
+                    SetGoVar(doorCodeFsm.FsmVariables, "Room Engine", engTf.gameObject);
+                    SetGoVar(doorCodeFsm.FsmVariables, "Engine to Check", engTf.gameObject);
+                }
+                var rn = doorCodeFsm.FsmVariables.FindFsmString("Room Name");
+                if (rn != null) rn.Value = displayName;
+                var od = doorCodeFsm.FsmVariables.FindFsmBool("outer drafted");
+                if (od != null) od.Value = true;
+            }
+
+            // 3. Add engine to Rooms in House if not already present
+            if (roomsInHouseProxy != null && roomsInHouseProxy.arrayList != null && engTf != null)
+            {
+                if (!roomsInHouseProxy.arrayList.Contains(engTf.gameObject))
+                    roomsInHouseProxy.arrayList.Add(engTf.gameObject);
+            }
+        }
+
         private static List<DoorSnapshot> CaptureRoomDoors(GameObject roomGo)
         {
             if (roomGo == null) return null;
@@ -646,6 +906,12 @@ namespace YggBpQuickSave
                     if (engGo != null)
                         snap.LockedEnginePath = SceneCache.GetCanonicalPath(engGo.transform);
                 }
+
+                // Belt-and-suspenders: if the Security Door child is live on this Door Code, always mark Security = true
+                // even if a special room (e.g. Closed Exhibit) or timing window left the FSM bool false.
+                var secDoorTf = FindSecurityDoorChild(doorCodeTf);
+                if (secDoorTf != null && secDoorTf.gameObject.activeSelf)
+                    snap.Security = true;
 
                 var quads = doorCodeTf != null ? doorCodeTf.Find("Door Quads") : null;
                 if (quads != null && Quaternion.Angle(quads.localRotation, Quaternion.identity) > 2.0f)
@@ -679,7 +945,9 @@ namespace YggBpQuickSave
             var planMgmt = SceneCache.FindByPath("/__SYSTEM/THE DRAFT/PLAN MANAGEMENT");
             var theGrid = SceneCache.TheGridGo;
             var doorsList = SceneCache.FindByPath("/__SYSTEM/Room Lists/THE DOORS LIST");
+            var securityList = SceneCache.FindByPath("/__SYSTEM/Room Lists/SECURITY LIST");
             var doorstlist = SceneCache.FindByPath("/__SYSTEM/THE DRAFT/PLAN MANAGEMENT/doorlist");
+            var digEngine = SceneCache.FindByPath("/__SYSTEM/Utility/Dig Engine");
 
             for (int i = 0; i < doorsContainer.childCount; i++)
             {
@@ -722,26 +990,39 @@ namespace YggBpQuickSave
                 var fsm = doorCodeTf != null ? FsmHelper.FindFsm(doorCodeTf.gameObject) : null;
                 if (fsm == null) continue;
 
+                bool isSecurity = DoorRestorePolicy.IsSecurityDoor(snap);
+                var securityDoorTf = FindSecurityDoorChild(doorCodeTf);
+
                 var vars = fsm.FsmVariables;
                 if (vars != null)
                 {
                     SetGoVar(vars, "Plan Management", planMgmt);
                     SetGoVar(vars, "THE GRID", theGrid);
                     SetGoVar(vars, "The Grid", theGrid);
-                    SetGoVar(vars, "The Doors List", doorsList);
+                    SetGoVar(vars, "The Doors List", isSecurity && securityList != null ? securityList : doorsList);
                     SetGoVar(vars, "doorstlist", doorstlist);
+                    SetGoVar(vars, "Dig Engine", digEngine);
                     SetGoVar(vars, "me", doorCodeTf.gameObject);
                     var defTf = doorTf.Find("DeadEndFinder");
                     if (defTf != null) SetGoVar(vars, "DeadEndFinder", defTf.gameObject);
+                    if (securityDoorTf != null) SetGoVar(vars, "Security Door", securityDoorTf.gameObject);
 
                     if (neighborTileIdx >= 1 && neighborTileIdx <= 46)
                     {
                         var targetTileGo = SceneCache.FindByPath($"/__SYSTEM/THE GRID/Tile {neighborTileIdx}");
                         SetGoVar(vars, "TargetTile", targetTileGo);
-                        SetIntVar(vars, "target tile", neighborTileIdx);
                     }
+                    // Vanilla Door Code convention: TargetTile (GameObject) = neighbor tile for CHECK DOORS 2,
+                    // while 'target tile' (int) & 'current tile' (int) = this room's own tile index.
                     if (myTileIdx >= 1 && myTileIdx <= 46)
+                    {
+                        SetIntVar(vars, "target tile", myTileIdx);
                         SetIntVar(vars, "current tile", myTileIdx);
+                    }
+
+                    var curRoomVar = vars.FindFsmString("CURRENT ROOM");
+                    if (curRoomVar != null && !string.IsNullOrEmpty(saved.Name))
+                        curRoomVar.Value = saved.Name;
 
                     var cdVar = vars.FindFsmFloat("Cardinal Direction");
                     if (cdVar != null) cdVar.Value = doorCodeTf.eulerAngles.y;
@@ -754,7 +1035,7 @@ namespace YggBpQuickSave
                         var lockVar = vars.FindFsmBool("LOCKED");
                         if (lockVar != null) lockVar.Value = snap.Locked;
                         var secVar = vars.FindFsmBool("Security");
-                        if (secVar != null) secVar.Value = snap.Security;
+                        if (secVar != null) secVar.Value = isSecurity;
                         var pickVar = vars.FindFsmBool("Pick Tried");
                         if (pickVar != null) pickVar.Value = snap.PickTried;
                         if (!string.IsNullOrEmpty(snap.LockedEnginePath))
@@ -765,15 +1046,18 @@ namespace YggBpQuickSave
                     }
                 }
 
+                // Mirror vanilla Door Code State 38 (Security Switch): because we jump directly past
+                // State 2 -> Lock it up -> Security Switch (and room baselines captured at t+0.9s already
+                // had Security Door active, so Layer 3 sees zero diff), we must explicitly toggle
+                // Door Code's children here so Security Door + Key Reader activate and regular door leaves hide!
+                SyncSecurityDoorVisuals(doorCodeTf, securityDoorTf, isSecurity);
+
                 // Jump directly past State 2 (Wait 0.4s) into the saved resting state so Door Code NEVER
                 // runs North/East/South/West -> CHECK DOORS -> Autodestruct against stale PLAN MANAGEMENT!
-                string targetState = (snap != null && !string.IsNullOrEmpty(snap.ActiveState) &&
-                    !string.Equals(snap.ActiveState, "State 2", StringComparison.Ordinal))
-                    ? snap.ActiveState
-                    : (snap != null && snap.Security ? "Wait Security" : "Wait 2");
+                string targetState = DoorRestorePolicy.ResolveTargetState(snap, isSecurity);
                 FsmSnapshotter.RestoreFsmStateSafe(fsm, targetState);
 
-                if (snap?.DoorQuadsLocalRot != null)
+                if (!isSecurity && snap?.DoorQuadsLocalRot != null)
                 {
                     var quads = doorCodeTf.Find("Door Quads");
                     if (quads != null) quads.localRotation = snap.DoorQuadsLocalRot.ToQuaternion();
@@ -909,6 +1193,128 @@ namespace YggBpQuickSave
                     }
                 }
             }
+
+            // Register all remaining active restored Door Code objects in PLAN MANAGEMENT/doorlist (so drafting
+            // into their adjacent tile later broadcasts 'checkdoors') and pin each active Key Reader's tile/room
+            // context after its 1-frame FsmTemplate Start() has settled.
+            var doorlistGo = SceneCache.FindByPath("/__SYSTEM/THE DRAFT/PLAN MANAGEMENT/doorlist");
+            var doorlistProxy = doorlistGo != null ? doorlistGo.GetComponent<PlayMakerArrayListProxy>() : null;
+            var planMgmt = SceneCache.FindByPath("/__SYSTEM/THE DRAFT/PLAN MANAGEMENT");
+            var theGrid = SceneCache.TheGridGo;
+            var digEngine = SceneCache.FindByPath("/__SYSTEM/Utility/Dig Engine");
+
+            for (int i = 0; i < placedRooms.Count; i++)
+            {
+                var (saved, go) = placedRooms[i];
+                if (saved.IsOuterRoom || go == null) continue;
+                if (string.Equals(saved.Name, "Entrance Hall", StringComparison.OrdinalIgnoreCase)) continue;
+
+                int myTileIdx = new ManorPosition(saved.Rank, saved.Column).TileIndex;
+                var doorsContainer = FindDoorsContainer(go.transform);
+                if (doorsContainer == null) continue;
+
+                for (int d = 0; d < doorsContainer.childCount; d++)
+                {
+                    var doorTf = doorsContainer.GetChild(d);
+                    if (doorTf == null || !doorTf.gameObject.activeSelf) continue;
+
+                    var doorCodeTf = doorTf.Find("Door Code");
+                    if (doorCodeTf == null) continue;
+
+                    if (doorlistProxy != null && doorlistProxy.arrayList != null &&
+                        !doorlistProxy.arrayList.Contains(doorCodeTf.gameObject))
+                    {
+                        doorlistProxy.arrayList.Add(doorCodeTf.gameObject);
+                    }
+
+                    var secDoorTf = FindSecurityDoorChild(doorCodeTf);
+                    if (secDoorTf != null && secDoorTf.gameObject.activeSelf)
+                        SyncKeyReaderContext(secDoorTf, myTileIdx, saved.Name, planMgmt, theGrid, digEngine);
+                }
+            }
+        }
+
+        private static Transform FindSecurityDoorChild(Transform doorCodeTf)
+        {
+            if (doorCodeTf == null) return null;
+            var exact = doorCodeTf.Find("Security Door");
+            if (exact != null) return exact;
+            for (int i = 0; i < doorCodeTf.childCount; i++)
+            {
+                var ch = doorCodeTf.GetChild(i);
+                if (ch != null && string.Equals(ch.name, "Security Door", StringComparison.OrdinalIgnoreCase))
+                    return ch;
+            }
+            return null;
+        }
+
+        private static void SyncSecurityDoorVisuals(Transform doorCodeTf, Transform securityDoorTf, bool isSecurity)
+        {
+            if (doorCodeTf == null || securityDoorTf == null) return;
+
+            if (isSecurity)
+            {
+                for (int i = 0; i < doorCodeTf.childCount; i++)
+                {
+                    var child = doorCodeTf.GetChild(i);
+                    if (child == null) continue;
+                    bool shouldBeActive = DoorRestorePolicy.ShouldActivateDoorCodeChild(child.name, isSecurity: true, hasSecurityDoorChild: true);
+                    if (child.gameObject.activeSelf != shouldBeActive)
+                        child.gameObject.SetActive(shouldBeActive);
+                }
+            }
+            else if (securityDoorTf.gameObject.activeSelf)
+            {
+                // Pooled room reuse: previously switched to Security Door, now restored as a regular door
+                for (int i = 0; i < doorCodeTf.childCount; i++)
+                {
+                    var child = doorCodeTf.GetChild(i);
+                    if (child == null) continue;
+                    bool shouldBeActive = DoorRestorePolicy.ShouldActivateDoorCodeChild(child.name, isSecurity: false, hasSecurityDoorChild: true);
+                    if (child.gameObject.activeSelf != shouldBeActive)
+                        child.gameObject.SetActive(shouldBeActive);
+                }
+            }
+        }
+
+        private static void SyncKeyReaderContext(
+            Transform securityDoorTf,
+            int myTileIdx,
+            string roomName,
+            GameObject planMgmt,
+            GameObject theGrid,
+            GameObject digEngine)
+        {
+            var keyReaderTf = FindDescendantByName(securityDoorTf, "Key Reader", maxDepth: 3);
+            if (keyReaderTf == null) return;
+            var krFsm = FsmHelper.FindFsm(keyReaderTf.gameObject);
+            var vars = krFsm?.FsmVariables;
+            if (vars == null) return;
+
+            if (myTileIdx >= 1 && myTileIdx <= 46)
+                SetIntVar(vars, "target tile", myTileIdx);
+            var curRoomVar = vars.FindFsmString("CURRENT ROOM");
+            if (curRoomVar != null && !string.IsNullOrEmpty(roomName))
+                curRoomVar.Value = roomName;
+            SetGoVar(vars, "Plan Management", planMgmt);
+            SetGoVar(vars, "THE GRID", theGrid);
+            SetGoVar(vars, "grid", theGrid);
+            SetGoVar(vars, "Dig Engine", digEngine);
+        }
+
+        private static Transform FindDescendantByName(Transform root, string targetName, int maxDepth)
+        {
+            if (root == null || maxDepth <= 0) return null;
+            for (int i = 0; i < root.childCount; i++)
+            {
+                var ch = root.GetChild(i);
+                if (ch == null) continue;
+                if (string.Equals(ch.name, targetName, StringComparison.OrdinalIgnoreCase))
+                    return ch;
+                var nested = FindDescendantByName(ch, targetName, maxDepth - 1);
+                if (nested != null) return nested;
+            }
+            return null;
         }
 
         private static Transform FindDoorsContainer(Transform roomRoot)
@@ -946,6 +1352,55 @@ namespace YggBpQuickSave
                 IsOuterRoom = s.IsOuterRoom,
                 DraftOrderIndex = s.DraftOrderIndex
             };
+        }
+    }
+
+    /// <summary>
+    /// Pure, unit-testable restoration policy for Door Code FSM resting states and Security Door child visibility.
+    /// </summary>
+    public static class DoorRestorePolicy
+    {
+        public static bool IsSecurityDoor(DoorSnapshot snap)
+        {
+            if (snap == null) return false;
+            if (snap.Security) return true;
+            if (string.IsNullOrEmpty(snap.ActiveState)) return false;
+
+            return string.Equals(snap.ActiveState, "Wait Security", StringComparison.Ordinal)
+                || string.Equals(snap.ActiveState, "Security Switch", StringComparison.Ordinal)
+                || string.Equals(snap.ActiveState, "Security List Add", StringComparison.Ordinal)
+                || string.Equals(snap.ActiveState, "Security List Add 2", StringComparison.Ordinal)
+                || string.Equals(snap.ActiveState, "Closed Exhibit", StringComparison.Ordinal);
+        }
+
+        public static string ResolveTargetState(DoorSnapshot snap, bool isSecurity)
+        {
+            string savedState = snap?.ActiveState;
+            if (!string.IsNullOrEmpty(savedState) && !IsTransientInitState(savedState))
+                return savedState;
+
+            return isSecurity ? "Wait Security" : "Wait 2";
+        }
+
+        public static bool ShouldActivateDoorCodeChild(string childName, bool isSecurity, bool hasSecurityDoorChild)
+        {
+            bool isSecurityChild = string.Equals(childName, "Security Door", StringComparison.OrdinalIgnoreCase);
+            if (isSecurity && hasSecurityDoorChild)
+                return isSecurityChild;
+            return !isSecurityChild;
+        }
+
+        private static bool IsTransientInitState(string stateName)
+        {
+            return string.Equals(stateName, "State 1", StringComparison.Ordinal)
+                || string.Equals(stateName, "Direction", StringComparison.Ordinal)
+                || string.Equals(stateName, "State 2", StringComparison.Ordinal)
+                || string.Equals(stateName, "Lock it up", StringComparison.Ordinal)
+                || string.Equals(stateName, "Lock it up 2", StringComparison.Ordinal)
+                || string.Equals(stateName, "Security List Add", StringComparison.Ordinal)
+                || string.Equals(stateName, "Security List Add 2", StringComparison.Ordinal)
+                || string.Equals(stateName, "Security Switch", StringComparison.Ordinal)
+                || string.Equals(stateName, "Closed Exhibit", StringComparison.Ordinal);
         }
     }
 }

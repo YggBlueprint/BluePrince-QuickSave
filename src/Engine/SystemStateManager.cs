@@ -138,8 +138,9 @@ namespace YggBpQuickSave.Engine
                 RestoreKeyIfPresent(kv.Key, doc, ref restored);
             }
 
-            // Refresh HUD counters, icon visibility, and TMP text cleanly
+            // Refresh HUD counters, icon visibility, Shrine Blessing/Curse Blueprint UI, and TMP text cleanly
             SyncHudDisplay(doc);
+            SyncBlessingAndCurseUi();
             RestoreStatsLogger(doc);
 
             Logger.Msg($"[SystemState] Restored {restored} system FSM/proxy objects.");
@@ -558,6 +559,180 @@ namespace YggBpQuickSave.Engine
             {
                 Logger.Warning($"[SystemState] RestoreStatsLogger skipped: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Re-applies Shrine Blessing / Curse Blueprint UI and side-effect flags from the restored
+        /// /Global Persitent Manager and /DAY/BLESSING SET variables WITHOUT re-running /DAY/BLESSING SET's
+        /// 'Begin' event (which would decrement Blessing Days by 1 and duplicate Gardener's 8 Courtyards).
+        /// </summary>
+        public static void SyncBlessingAndCurseUi()
+        {
+            try
+            {
+                string gpmBlessing = FsmHelper.GetFsmString("/Global Persitent Manager", "Blessing")?.Trim();
+                string setBlessing = FsmHelper.GetFsmString("/DAY/BLESSING SET", "Blessing Name")?.Trim();
+                string activeBlessing = !string.IsNullOrEmpty(gpmBlessing) ? gpmBlessing : (setBlessing ?? string.Empty);
+
+                int? gpmDays = FsmHelper.GetFsmInt("/Global Persitent Manager", "Blessing Days", logError: false);
+                int? setDays = FsmHelper.GetFsmInt("/DAY/BLESSING SET", "Blessing Days", logError: false);
+                int blessingDays = gpmDays ?? setDays ?? 0;
+                bool curseMode = FsmHelper.GetFsmBool("/DAY/BLESSING SET", "Curse Mode", logError: false) ?? false;
+
+                // Keep /Global Persitent Manager and /DAY/BLESSING SET in exact sync for mechanical consumers
+                // (PLAN MANAGEMENT, DICE GOLD, DRAFT UI, Steps Manager, etc.)
+                if (!string.Equals(gpmBlessing ?? string.Empty, activeBlessing, StringComparison.Ordinal))
+                    FsmHelper.SetFsmString("/Global Persitent Manager", "Blessing", activeBlessing);
+                if (!string.Equals(setBlessing ?? string.Empty, activeBlessing, StringComparison.Ordinal))
+                    FsmHelper.SetFsmString("/DAY/BLESSING SET", "Blessing Name", activeBlessing);
+                if (gpmDays.HasValue && (!setDays.HasValue || setDays.Value != blessingDays))
+                    FsmHelper.SetFsmInt("/DAY/BLESSING SET", "Blessing Days", blessingDays);
+
+                var mode = BlessingRestorePolicy.Classify(activeBlessing, curseMode);
+
+                var blessingMenuGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /BLESSING MENU", useCache: false);
+                var curseGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /CURSE", useCache: false);
+                var curseMiniGo = SceneCache.FindByPath("/UI OVERLAY CAM/MENU/Blue Print /CURSE mini", useCache: false);
+
+                if (mode == BlessingRestoreMode.ActiveBlessing)
+                {
+                    if (curseGo != null && curseGo.activeSelf) curseGo.SetActive(false);
+                    if (curseMiniGo != null && curseMiniGo.activeSelf) curseMiniGo.SetActive(false);
+
+                    if (blessingMenuGo != null)
+                    {
+                        // Cycle activeSelf so BLESSING MENU's native 'Number Set -> State 1' FSM runs fresh
+                        // from /Global Persitent Manager (Blessing + Blessing Days), setting TIME NUMBER and
+                        // activating the matching badge under The Blessings/.
+                        if (blessingMenuGo.activeSelf)
+                            blessingMenuGo.SetActive(false);
+                        blessingMenuGo.SetActive(true);
+
+                        // Belt-and-suspenders: also ensure legacy badge names (e.g. "Wanderer Text", "Astrolger Text")
+                        // whose child name differs from Blessing string are activated cleanly.
+                        var theBlessingsTf = blessingMenuGo.transform.Find("The Blessings");
+                        if (theBlessingsTf != null)
+                        {
+                            string badgeName = BlessingRestorePolicy.ResolveBlessingBadgeChildName(activeBlessing);
+                            var badgeTf = theBlessingsTf.Find(badgeName);
+                            if (badgeTf != null && !badgeTf.gameObject.activeSelf)
+                                badgeTf.gameObject.SetActive(true);
+                        }
+                    }
+
+                    // Sync Wraith steps icon if Wraith blessing is active
+                    bool isWraith = string.Equals(activeBlessing, "Wraith", StringComparison.OrdinalIgnoreCase);
+                    var wraithIcon = SceneCache.FindByPath("/__SYSTEM/HUD/Steps/Steps Icon/Wraith Icon", useCache: false);
+                    if (wraithIcon != null && isWraith && !wraithIcon.activeSelf)
+                        wraithIcon.SetActive(true);
+                }
+                else if (mode == BlessingRestoreMode.Curse)
+                {
+                    if (blessingMenuGo != null && blessingMenuGo.activeSelf) blessingMenuGo.SetActive(false);
+                    if (curseGo != null && !curseGo.activeSelf) curseGo.SetActive(true);
+                    if (curseMiniGo != null && !curseMiniGo.activeSelf) curseMiniGo.SetActive(true);
+                    SetHudTmpText("/UI OVERLAY CAM/MENU/Blue Print /CURSE/Blessing Default (1)/Small Box", (blessingDays + 1).ToString());
+                }
+                else
+                {
+                    if (blessingMenuGo != null && blessingMenuGo.activeSelf) blessingMenuGo.SetActive(false);
+                    if (curseGo != null && curseGo.activeSelf) curseGo.SetActive(false);
+                    if (curseMiniGo != null && curseMiniGo.activeSelf) curseMiniGo.SetActive(false);
+                }
+
+                // Sync RANK 2..9 rankblessing flag (Wanderer / Noble)
+                bool isRankBlessing = BlessingRestorePolicy.IsRankBlessing(activeBlessing);
+                for (int r = 2; r <= 9; r++)
+                {
+                    var rankGo = SceneCache.FindByPath($"/__SYSTEM/THE GRID/RANK {r}", useCache: false);
+                    if (rankGo != null)
+                        FsmHelper.SetFsmBool($"/__SYSTEM/THE GRID/RANK {r}", "rankblessing", isRankBlessing);
+                }
+
+                // Sync StatsLogger.CurrentDayStats.Blessing enum property (skipped by primitive CaptureStatsLogger)
+                SyncStatsLoggerBlessingEnum(activeBlessing);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[SystemState] SyncBlessingAndCurseUi warning: {ex.Message}");
+            }
+        }
+
+        private static void SyncStatsLoggerBlessingEnum(string activeBlessing)
+        {
+            try
+            {
+                var slGo = SceneCache.FindByPath("/DAY/SAVE SYSTEM/StatsLogger");
+                if (slGo == null) return;
+                var sl = slGo.GetComponent<StatsLogger>();
+                if (sl == null || sl.CurrentDayStats == null) return;
+
+                var prop = sl.CurrentDayStats.GetType().GetProperty("Blessing", BindingFlags.Public | BindingFlags.Instance);
+                if (prop == null || !prop.CanWrite || !prop.PropertyType.IsEnum) return;
+
+                string enumName = BlessingRestorePolicy.ResolveStatsLoggerEnumName(activeBlessing);
+                if (Enum.TryParse(prop.PropertyType, enumName, ignoreCase: true, out object parsed))
+                    prop.SetValue(sl.CurrentDayStats, parsed);
+            }
+            catch { }
+        }
+    }
+
+    public enum BlessingRestoreMode
+    {
+        NoBlessing = 0,
+        ActiveBlessing = 1,
+        Curse = 2
+    }
+
+    /// <summary>
+    /// Pure, unit-testable policy for restoring Shrine Blessings and Curses on QuickLoad.
+    /// </summary>
+    public static class BlessingRestorePolicy
+    {
+        public static BlessingRestoreMode Classify(string blessingName, bool curseMode)
+        {
+            if (curseMode || string.Equals(blessingName?.Trim(), "Curse", StringComparison.OrdinalIgnoreCase))
+                return BlessingRestoreMode.Curse;
+
+            if (!string.IsNullOrWhiteSpace(blessingName))
+                return BlessingRestoreMode.ActiveBlessing;
+
+            return BlessingRestoreMode.NoBlessing;
+        }
+
+        public static string ResolveBlessingBadgeChildName(string blessingName)
+        {
+            if (string.IsNullOrWhiteSpace(blessingName)) return string.Empty;
+            string trimmed = blessingName.Trim();
+            switch (trimmed.ToUpperInvariant())
+            {
+                case "WANDERER": return "Wanderer Text";
+                case "DREAMER": return "Dreamer Text";
+                case "ASTROLOGER":
+                case "ASTROLGER": return "Astrolger Text";
+                case "THINKER": return "Thinker Text";
+                case "MINSTREL": return "Minstrel Text";
+                case "PIONEER": return "Pioneer Text";
+                case "NOBLE": return "Noble Text";
+                case "MERCHANT": return "Merchant Text";
+                default: return trimmed;
+            }
+        }
+
+        public static bool IsRankBlessing(string blessingName)
+        {
+            if (string.IsNullOrWhiteSpace(blessingName)) return false;
+            string trimmed = blessingName.Trim();
+            return string.Equals(trimmed, "Wanderer", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmed, "Noble", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string ResolveStatsLoggerEnumName(string blessingName)
+        {
+            if (string.IsNullOrWhiteSpace(blessingName)) return "None";
+            string compact = blessingName.Trim().Replace(" ", string.Empty);
+            return compact;
         }
     }
 }

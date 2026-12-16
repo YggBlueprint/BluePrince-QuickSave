@@ -46,6 +46,9 @@ namespace YggBpQuickSave.Tests
             TestContinueArrowLayoutExpansion();
             TestCullerRestorePolicy();
             TestExplorationUiPolicy();
+            TestDoorRestorePolicy();
+            TestOuterRoomPolicy();
+            TestBlessingRestorePolicy();
 
             Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
             return _failed == 0 ? 0 : 1;
@@ -692,6 +695,108 @@ namespace YggBpQuickSave.Tests
             Assert(
                 !ExplorationUiPolicy.ShouldWatchdogHealMenu(anyLegitimateModalOpen: false, true, true, "Menu State"),
                 "Watchdog never closes a legitimately open Menu State");
+        }
+
+        private static void TestDoorRestorePolicy()
+        {
+            Console.WriteLine("\n[TestDoorRestorePolicy]");
+
+            // Security door detection from bool or state (covers existing v0.9 saves too)
+            var secByBool = new DoorSnapshot { Name = "W Door", ActiveSelf = true, Locked = true, Security = true, ActiveState = "Wait Security" };
+            var secByState = new DoorSnapshot { Name = "E Door", ActiveSelf = true, Locked = true, Security = false, ActiveState = "Wait Security" };
+            var secMidInit = new DoorSnapshot { Name = "N Door", ActiveSelf = true, Locked = true, Security = false, ActiveState = "Security Switch" };
+            var regLocked = new DoorSnapshot { Name = "N Door", ActiveSelf = true, Locked = true, Security = false, ActiveState = "Wait 2" };
+            var regInit = new DoorSnapshot { Name = "S Door", ActiveSelf = true, Locked = false, Security = false, ActiveState = "State 2" };
+            var openedSec = new DoorSnapshot { Name = "W Door", ActiveSelf = true, Locked = true, Security = true, ActiveState = "State 7" };
+
+            Assert(DoorRestorePolicy.IsSecurityDoor(secByBool), "Security=true + Wait Security detected as Security Door");
+            Assert(DoorRestorePolicy.IsSecurityDoor(secByState), "Wait Security state detected as Security Door even if Security bool false");
+            Assert(DoorRestorePolicy.IsSecurityDoor(secMidInit), "Security Switch state detected as Security Door");
+            Assert(!DoorRestorePolicy.IsSecurityDoor(regLocked), "Regular locked door in Wait 2 is NOT Security Door");
+            Assert(!DoorRestorePolicy.IsSecurityDoor(null), "Null DoorSnapshot is NOT Security Door");
+
+            // Target resting state resolution
+            Assert(DoorRestorePolicy.ResolveTargetState(secByBool, isSecurity: true) == "Wait Security", "Locked Security Door stays in Wait Security");
+            Assert(DoorRestorePolicy.ResolveTargetState(secMidInit, isSecurity: true) == "Wait Security", "Transient Security Switch resolves to Wait Security");
+            Assert(DoorRestorePolicy.ResolveTargetState(openedSec, isSecurity: true) == "State 7", "Opened Security Door preserves State 7");
+            Assert(DoorRestorePolicy.ResolveTargetState(regLocked, isSecurity: false) == "Wait 2", "Regular locked door stays in Wait 2");
+            Assert(DoorRestorePolicy.ResolveTargetState(regInit, isSecurity: false) == "Wait 2", "Transient State 2 resolves to Wait 2");
+
+            // Door Code child visual visibility (mirrors vanilla State 38 Security Switch)
+            Assert(DoorRestorePolicy.ShouldActivateDoorCodeChild("Security Door", isSecurity: true, hasSecurityDoorChild: true),
+                "Security Door child activates when isSecurity=true");
+            Assert(!DoorRestorePolicy.ShouldActivateDoorCodeChild("Basic Door A", isSecurity: true, hasSecurityDoorChild: true),
+                "Basic Door A hides when isSecurity=true");
+            Assert(!DoorRestorePolicy.ShouldActivateDoorCodeChild("Door Quads", isSecurity: true, hasSecurityDoorChild: true),
+                "Door Quads hides when isSecurity=true");
+            Assert(!DoorRestorePolicy.ShouldActivateDoorCodeChild("Security Door", isSecurity: false, hasSecurityDoorChild: true),
+                "Security Door child hides when isSecurity=false (pooled reuse)");
+            Assert(DoorRestorePolicy.ShouldActivateDoorCodeChild("Basic Door A", isSecurity: false, hasSecurityDoorChild: true),
+                "Basic Door A activates when isSecurity=false (pooled reuse)");
+        }
+
+        private static void TestOuterRoomPolicy()
+        {
+            Console.WriteLine("\n[TestOuterRoomPolicy]");
+
+            // All 7 live /Standalone Rooms/* spawn anchors MUST be detected as Outer Rooms
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-33.7814f, -1.328f, 10.1183f), "Root Hovel Shed Spawn detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-33.054f, -1.36f, 9.6161f), "Bomb Shelter Spwn detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-34.6082f, -1.368f, 10.6809f), "Schoolhouse Spwn detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-35.621f, -1.381f, 11.37f), "Trading Post Spwn detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-39.1633f, -2.338f, 13.8166f), "Standard Room Spwn (Monk Outer Room) detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-40.296f, -1.348f, 14.5873f), "Shrine Spwn detected");
+            Assert(OuterRoomPolicy.IsOuterRoomPosition(-56.91f, -3.635f, 27.86f), "Tomb Spwn detected");
+
+            // Manor grid rooms and parked pools MUST NOT be classified as Outer Rooms
+            Assert(!OuterRoomPolicy.IsOuterRoomPosition(15f, 0f, 15f), "Manor A1 not Outer Room");
+            Assert(!OuterRoomPolicy.IsOuterRoomPosition(35f, 0f, 15f), "Manor C1 (Entrance Hall) not Outer Room");
+            Assert(!OuterRoomPolicy.IsOuterRoomPosition(35f, 0f, 95f), "Manor C9 (Antechamber) not Outer Room");
+            Assert(!OuterRoomPolicy.IsOuterRoomPosition(-1000f, -1000f, -1000f), "Parked pool room not Outer Room");
+
+            // Spawn anchor resolution (for retroactive recovery)
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("TOMB") == "Tomb Spwn", "TOMB -> Tomb Spwn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("SHRINE") == "Shrine Spwn", "SHRINE -> Shrine Spwn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("BOMB SHELTER") == "Bomb Shelter Spwn", "BOMB SHELTER -> Bomb Shelter Spwn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("TRADING POST") == "Trading Post Spwn", "TRADING POST -> Trading Post Spwn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("SCHOOLHOUSE") == "Schoolhouse Spwn", "SCHOOLHOUSE -> Schoolhouse Spwn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("TOOLSHED") == "Root Hovel Shed Spawn", "TOOLSHED -> Root Hovel Shed Spawn");
+            Assert(OuterRoomPolicy.ResolveSpawnAnchorName("GARAGE") == "Standard Room Spwn", "Monk GARAGE -> Standard Room Spwn");
+
+            // Outer Room Blueprint color badge mapping
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("<color=#0093ec>Blueprint,</color> Dead End, Outer Room") == "BLUE LABEL", "Blueprint -> BLUE LABEL");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("<color=#6A6E7B>Blackprint,</color> Dead End, Outer Room") == "BLACK", "Blackprint -> BLACK");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("<color=#...>Red Room,</color> Outer Room") == "Red Label", "Red Room -> Red Label");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("Green Room, Outer Room") == "GREEN LABEL", "Green Room -> GREEN LABEL");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("Shop, Outer Room") == "GOLD", "Shop -> GOLD");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("Bedroom, Outer Room") == "VIOLET LABEL", "Bedroom -> VIOLET LABEL");
+            Assert(OuterRoomPolicy.ResolveOuterColorLabelChildName("Hallway, Outer Room") == "ORANGE LABEL", "Hallway -> ORANGE LABEL");
+        }
+
+        private static void TestBlessingRestorePolicy()
+        {
+            Console.WriteLine("\n[TestBlessingRestorePolicy]");
+
+            Assert(BlessingRestorePolicy.Classify("", false) == BlessingRestoreMode.NoBlessing, "Empty blessing + !curseMode -> NoBlessing");
+            Assert(BlessingRestorePolicy.Classify("   ", false) == BlessingRestoreMode.NoBlessing, "Whitespace blessing -> NoBlessing");
+            Assert(BlessingRestorePolicy.Classify("High Roller", false) == BlessingRestoreMode.ActiveBlessing, "High Roller -> ActiveBlessing");
+            Assert(BlessingRestorePolicy.Classify("Monk", false) == BlessingRestoreMode.ActiveBlessing, "Monk -> ActiveBlessing");
+            Assert(BlessingRestorePolicy.Classify("Curse", false) == BlessingRestoreMode.Curse, "Curse name -> Curse");
+            Assert(BlessingRestorePolicy.Classify("", true) == BlessingRestoreMode.Curse, "curseMode=true -> Curse");
+
+            Assert(BlessingRestorePolicy.ResolveBlessingBadgeChildName("High Roller") == "High Roller", "High Roller badge name exact");
+            Assert(BlessingRestorePolicy.ResolveBlessingBadgeChildName("Berry Picker") == "Berry Picker", "Berry Picker badge name exact");
+            Assert(BlessingRestorePolicy.ResolveBlessingBadgeChildName("Wanderer") == "Wanderer Text", "Legacy Wanderer -> Wanderer Text");
+            Assert(BlessingRestorePolicy.ResolveBlessingBadgeChildName("Astrologer") == "Astrolger Text", "Legacy Astrologer -> Astrolger Text");
+            Assert(BlessingRestorePolicy.ResolveBlessingBadgeChildName("Merchant") == "Merchant Text", "Legacy Merchant -> Merchant Text");
+
+            Assert(BlessingRestorePolicy.IsRankBlessing("Wanderer"), "Wanderer is rank blessing");
+            Assert(BlessingRestorePolicy.IsRankBlessing("Noble"), "Noble is rank blessing");
+            Assert(!BlessingRestorePolicy.IsRankBlessing("High Roller"), "High Roller is not rank blessing");
+
+            Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("") == "None", "Empty -> None enum");
+            Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("High Roller") == "HighRoller", "High Roller -> HighRoller enum");
+            Assert(BlessingRestorePolicy.ResolveStatsLoggerEnumName("Berry Picker") == "BerryPicker", "Berry Picker -> BerryPicker enum");
         }
     }
 }
