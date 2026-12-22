@@ -231,7 +231,7 @@ namespace YggBpQuickSave
             if (hitFloor && cc != null)
             {
                 float halfH = cc.height * 0.5f;
-                float floorSafeY = floorHit.point.y + halfH + 0.03f;
+                float floorSafeY = floorHit.point.y + halfH + cc.skinWidth + 0.03f;
                 // Guard against any non-floor prop collider slightly above targetPos
                 float safeY = (floorSafeY - targetPos.y > 0.6f) ? targetPos.y : Mathf.Max(targetPos.y, floorSafeY);
                 playerGo.transform.position = new Vector3(targetPos.x, safeY, targetPos.z);
@@ -241,9 +241,15 @@ namespace YggBpQuickSave
                 playerGo.transform.position = targetPos;
             }
 
+            // Sync newly activated Phase 3 colliders & player transform into PhysX and absorb any
+            // Phase 3 frame-time spike across one frozen frame before enabling CharacterController/FPC.
+            Physics.SyncTransforms();
+            yield return null;
+
             if (cc != null) cc.enabled = true;
             if (fpc != null)
             {
+                fpc.m_MoveDir = Vector3.zero;
                 fpc.EnableYCheck = snap.EnableYCheck;
                 if (camTf != null && fpc.m_MouseLook != null)
                 {
