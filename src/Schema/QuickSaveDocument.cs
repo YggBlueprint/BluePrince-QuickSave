@@ -88,7 +88,7 @@ namespace YggBpQuickSave.Schema
         public int CurrentDay { get; set; }
         public string SavedUtc { get; set; } = string.Empty;
         public string GameVersion { get; set; } = string.Empty;
-        public string QuickSaveVersion { get; set; } = "0.93";
+        public string QuickSaveVersion { get; set; } = "0.94";
         public Dictionary<string, string> ActiveMods { get; set; } = new Dictionary<string, string>();
         public List<string> RequiredRoomMods { get; set; } = new List<string>();
     }
