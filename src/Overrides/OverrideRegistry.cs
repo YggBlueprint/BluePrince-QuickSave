@@ -1004,13 +1004,38 @@ namespace YggBpQuickSave.Overrides
 
                 if (!string.IsNullOrEmpty(e.PrefabName))
                 {
-                    var prefab = FsmSnapshotter.ResolvePrefabByName(e.PrefabName);
-                    if (prefab != null)
+                    var rp = fsm.FsmVariables.FindFsmGameObject("Room Prefab");
+                    var rpr = fsm.FsmVariables.FindFsmGameObject("RoomPrefabRef");
+                    var currentPrefab = rp?.Value ?? rpr?.Value;
+                    string currentPrefabName = currentPrefab != null ? DraftVariantTracker.StripCloneSuffix(currentPrefab.name) : string.Empty;
+                    bool currentValid = FsmSnapshotter.IsValidRoomPrefab(currentPrefab);
+
+                    if (PrefabResolutionPolicy.ShouldReplaceRoomEnginePrefab(currentPrefabName, currentValid, e.PrefabName))
                     {
-                        var rp = fsm.FsmVariables.FindFsmGameObject("Room Prefab");
-                        if (rp != null) rp.Value = prefab;
-                        var rpr = fsm.FsmVariables.FindFsmGameObject("RoomPrefabRef");
-                        if (rpr != null) rpr.Value = prefab;
+                        GameObject prefab = null;
+
+                        // Prefer direct canonical reference from the upgraded child engine when available
+                        if (!string.IsNullOrEmpty(e.UpgradedChildEngineName))
+                        {
+                            var childTf = engTf.Find(e.UpgradedChildEngineName);
+                            var childFsm = childTf != null ? FsmHelper.FindFsm(childTf.gameObject) : null;
+                            var childPrefab = childFsm?.FsmVariables?.FindFsmGameObject("Room Prefab")?.Value
+                                ?? childFsm?.FsmVariables?.FindFsmGameObject("RoomPrefabRef")?.Value;
+                            if (childPrefab != null && FsmSnapshotter.IsValidRoomPrefab(childPrefab) &&
+                                string.Equals(DraftVariantTracker.StripCloneSuffix(childPrefab.name), e.PrefabName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                prefab = childPrefab;
+                            }
+                        }
+
+                        if (prefab == null)
+                            prefab = FsmSnapshotter.ResolveRoomPrefabByName(e.PrefabName);
+
+                        if (prefab != null)
+                        {
+                            if (rp != null) rp.Value = prefab;
+                            if (rpr != null) rpr.Value = prefab;
+                        }
                     }
                 }
 

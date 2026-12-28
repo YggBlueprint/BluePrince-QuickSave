@@ -20,8 +20,10 @@ namespace YggBpQuickSave.Engine
 
         private const int Base64ArrayThreshold = 64;
 
-        // One-shot prefab cache for resolving non-scene sharedassets2 prefabs (e.g. inventory items) during QuickLoad
-        private static Dictionary<string, GameObject> _prefabCache;
+        // One-shot prefab caches for resolving non-scene sharedassets2 prefabs during QuickLoad.
+        // Scored so root prefab assets always beat nested children (e.g. Guest Bedroom/.../Bedroom).
+        private static Dictionary<string, (GameObject Go, int Score)> _prefabCache;
+        private static Dictionary<string, (GameObject Go, int Score)> _roomPrefabCache;
 
         // Action type substrings considered one-shot side-effects (unsafe to re-run OnEnter during restore)
         private static readonly string[] SideEffectActionTokens =
@@ -45,28 +47,103 @@ namespace YggBpQuickSave.Engine
         public static void ClearPrefabCache()
         {
             _prefabCache = null;
+            _roomPrefabCache = null;
+        }
+
+        private static void EnsurePrefabCaches()
+        {
+            if (_prefabCache != null && _roomPrefabCache != null) return;
+
+            _prefabCache = new Dictionary<string, (GameObject, int)>(StringComparer.Ordinal);
+            _roomPrefabCache = new Dictionary<string, (GameObject, int)>(StringComparer.Ordinal);
+
+            var all = Resources.FindObjectsOfTypeAll<GameObject>();
+            for (int i = 0; i < all.Length; i++)
+            {
+                var go = all[i];
+                if (go == null) continue;
+                if (go.scene.IsValid()) continue;
+
+                string name = go.name;
+                if (string.IsNullOrEmpty(name)) continue;
+
+                Transform tf = go.transform;
+                bool isRoot = tf.parent == null;
+                int childCount = tf.childCount;
+                // Only inspect Room component on root prefab assets (~few hundred objects) to keep cache build sub-ms.
+                bool hasRoom = isRoot && go.GetComponent<Room>() != null;
+
+                int genericScore = PrefabResolutionPolicy.ScoreGenericPrefabCandidate(
+                    isAsset: true, isRoot: isRoot, hasRoomComponent: hasRoom, childCount: childCount);
+                if (genericScore >= 0 && (!_prefabCache.TryGetValue(name, out var prevGen) || genericScore > prevGen.Score))
+                    _prefabCache[name] = (go, genericScore);
+
+                int roomScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                    isAsset: true, isRoot: isRoot, hasRoomComponent: hasRoom, childCount: childCount, isActiveInScene: false);
+                if (roomScore >= 0 && (!_roomPrefabCache.TryGetValue(name, out var prevRoom) || roomScore > prevRoom.Score))
+                    _roomPrefabCache[name] = (go, roomScore);
+            }
         }
 
         public static GameObject ResolvePrefabByName(string prefabName)
         {
             if (string.IsNullOrEmpty(prefabName)) return null;
-            if (_prefabCache == null)
+            EnsurePrefabCaches();
+
+            if (_prefabCache.TryGetValue(prefabName, out var found) && found.Go != null)
+                return found.Go;
+            return null;
+        }
+
+        /// <summary>
+        /// Resolves a Room prefab strictly preferring root prefab assets with a <see cref="Room"/> component,
+        /// never returning nested child objects inside unrelated room prefabs (such as
+        /// "Guest Bedroom/_GAMEPLAY/Guess Bedroom Effects/Bedroom").
+        /// </summary>
+        public static GameObject ResolveRoomPrefabByName(string prefabName)
+        {
+            if (string.IsNullOrEmpty(prefabName)) return null;
+            EnsurePrefabCaches();
+
+            if (_roomPrefabCache.TryGetValue(prefabName, out var found) && found.Go != null)
+                return found.Go;
+
+            // Fallback for custom mod room templates kept inactive in-scene under a template holder
+            var all = Resources.FindObjectsOfTypeAll<GameObject>();
+            GameObject best = null;
+            int bestScore = -1;
+            for (int i = 0; i < all.Length; i++)
             {
-                _prefabCache = new Dictionary<string, GameObject>(StringComparer.Ordinal);
-                var all = Resources.FindObjectsOfTypeAll<GameObject>();
-                for (int i = 0; i < all.Length; i++)
+                var go = all[i];
+                if (go == null || !go.scene.IsValid() || go.activeInHierarchy) continue;
+                if (!string.Equals(go.name, prefabName, StringComparison.OrdinalIgnoreCase)) continue;
+                int childCount = go.transform.childCount;
+                if (childCount == 0) continue;
+                bool hasRoom = go.GetComponent<Room>() != null;
+                int score = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                    isAsset: false, isRoot: go.transform.parent == null, hasRoomComponent: hasRoom,
+                    childCount: childCount, isActiveInScene: false);
+                if (score > bestScore)
                 {
-                    var go = all[i];
-                    if (go == null) continue;
-                    // Prefer asset/prefab objects (!scene.IsValid()), fall back if unique
-                    if (!go.scene.IsValid() && !_prefabCache.ContainsKey(go.name))
-                        _prefabCache[go.name] = go;
+                    bestScore = score;
+                    best = go;
                 }
             }
 
-            if (_prefabCache.TryGetValue(prefabName, out var found) && found != null)
-                return found;
-            return null;
+            if (best != null)
+                _roomPrefabCache[prefabName] = (best, bestScore);
+            return best;
+        }
+
+        public static bool IsValidRoomPrefab(GameObject go)
+        {
+            if (go == null) return false;
+            bool isAsset = !go.scene.IsValid();
+            bool isRoot = go.transform.parent == null;
+            int childCount = go.transform.childCount;
+            bool hasRoom = (isRoot || !isAsset) && go.GetComponent<Room>() != null;
+            bool isActiveInScene = go.scene.IsValid() && go.activeInHierarchy;
+            return PrefabResolutionPolicy.ScoreRoomPrefabCandidate(isAsset, isRoot, hasRoom, childCount, isActiveInScene) >= 0;
         }
 
         public static FsmObjectSnapshot CaptureGameObject(GameObject go, bool captureActiveSelf = true)
@@ -570,14 +647,24 @@ namespace YggBpQuickSave.Engine
             if (go == null) return new FsmVarDto { T = "go", S = null };
             if (go.scene.IsValid())
                 return new FsmVarDto { T = "go", S = SceneCache.GetCanonicalPath(go.transform) };
-            return new FsmVarDto { T = "go", S = "prefab::" + go.name };
+            if (go.transform.parent == null)
+                return new FsmVarDto { T = "go", S = "prefab::" + go.name };
+            return new FsmVarDto { T = "go", S = "prefab::" + SceneCache.GetCanonicalPath(go.transform).TrimStart('/') };
         }
 
         public static GameObject DecodeGameObject(FsmVarDto dto)
         {
             if (dto == null || string.IsNullOrEmpty(dto.S)) return null;
             if (dto.S.StartsWith("prefab::", StringComparison.Ordinal))
-                return ResolvePrefabByName(dto.S.Substring(8));
+            {
+                string spec = dto.S.Substring(8);
+                if (PrefabResolutionPolicy.TrySplitPrefabPath(spec, out string rootName, out string relPath))
+                {
+                    var rootGo = ResolvePrefabByName(rootName);
+                    return rootGo != null ? rootGo.transform.Find(relPath)?.gameObject : null;
+                }
+                return ResolvePrefabByName(spec);
+            }
 
             var direct = SceneCache.FindByPath(dto.S, useCache: false);
             if (direct != null) return direct;
@@ -837,6 +924,67 @@ namespace YggBpQuickSave.Engine
                     return proxies[i];
             }
             return fallbackIndex < proxies.Length ? proxies[fallbackIndex] : null;
+        }
+    }
+
+    /// <summary>
+    /// Pure, unit-testable selection &amp; path-encoding policy for Unity prefab assets.
+    /// Prevents nested child GameObjects inside unrelated prefabs (e.g.
+    /// "Guest Bedroom/_GAMEPLAY/Guess Bedroom Effects/Bedroom") from shadowing root
+    /// room/item prefabs during QuickLoad resolution.
+    /// </summary>
+    public static class PrefabResolutionPolicy
+    {
+        public static int ScoreGenericPrefabCandidate(bool isAsset, bool isRoot, bool hasRoomComponent, int childCount)
+        {
+            if (!isAsset) return -1;
+            int score = isRoot ? 1000 : 100;
+            if (hasRoomComponent) score += 200;
+            if (childCount > 0) score += 50;
+            return score;
+        }
+
+        public static int ScoreRoomPrefabCandidate(bool isAsset, bool isRoot, bool hasRoomComponent, int childCount, bool isActiveInScene)
+        {
+            // Never match nested children inside another prefab asset (e.g. Guess Bedroom Effects/Bedroom)
+            if (isAsset && !isRoot) return -1;
+
+            if (isAsset && isRoot)
+            {
+                if (!hasRoomComponent && childCount == 0) return -1;
+                int score = 1000;
+                if (hasRoomComponent) score += 400;
+                if (childCount > 0) score += 100;
+                return score;
+            }
+
+            // Inactive in-scene template with a Room component (e.g. custom mod room templates)
+            if (!isAsset && hasRoomComponent && !isActiveInScene && childCount > 0)
+                return 500;
+
+            return -1;
+        }
+
+        public static bool ShouldReplaceRoomEnginePrefab(
+            string currentPrefabName,
+            bool currentIsValidRoomPrefab,
+            string desiredPrefabName)
+        {
+            if (string.IsNullOrWhiteSpace(desiredPrefabName)) return false;
+            if (!currentIsValidRoomPrefab) return true;
+            return !string.Equals(currentPrefabName, desiredPrefabName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool TrySplitPrefabPath(string encodedSpec, out string rootName, out string relativeChildPath)
+        {
+            rootName = null;
+            relativeChildPath = null;
+            if (string.IsNullOrEmpty(encodedSpec)) return false;
+            int slash = encodedSpec.IndexOf('/');
+            if (slash <= 0 || slash >= encodedSpec.Length - 1) return false;
+            rootName = encodedSpec.Substring(0, slash);
+            relativeChildPath = encodedSpec.Substring(slash + 1);
+            return true;
         }
     }
 }

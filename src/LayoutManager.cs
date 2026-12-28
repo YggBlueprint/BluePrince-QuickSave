@@ -589,21 +589,24 @@ namespace YggBpQuickSave
                 }
             }
 
-            // Prefer canonical Room Engine prefab whenever it matches the drafted prefab name (avoids wrong-orientation duplicate assets)
-            if (enginePrefab != null && (string.IsNullOrEmpty(saved.PrefabName) ||
-                string.Equals(enginePrefab.name, saved.PrefabName, StringComparison.OrdinalIgnoreCase)))
+            // Prefer canonical Room Engine prefab whenever it is a valid room prefab and matches the drafted prefab name
+            // (avoids wrong-orientation duplicate assets and rejects corrupted nested child references).
+            if (enginePrefab != null && FsmSnapshotter.IsValidRoomPrefab(enginePrefab) &&
+                (string.IsNullOrEmpty(saved.PrefabName) ||
+                 string.Equals(enginePrefab.name, saved.PrefabName, StringComparison.OrdinalIgnoreCase)))
             {
                 return enginePrefab;
             }
 
-            // Fall back to exact prefab name lookup when a room was drafted pre-upgrade before an Upgrade Disk swapped the engine!
+            // Fall back to strict room prefab lookup (root asset with Room component / child hierarchy;
+            // never a nested child inside another prefab such as Guess Bedroom Effects/Bedroom).
             if (!string.IsNullOrEmpty(saved.PrefabName))
             {
-                var exact = FsmSnapshotter.ResolvePrefabByName(saved.PrefabName);
+                var exact = FsmSnapshotter.ResolveRoomPrefabByName(saved.PrefabName);
                 if (exact != null) return exact;
             }
 
-            return enginePrefab;
+            return FsmSnapshotter.IsValidRoomPrefab(enginePrefab) ? enginePrefab : null;
         }
 
         private static bool IsGarageInPierceMode(GameObject garageGo)

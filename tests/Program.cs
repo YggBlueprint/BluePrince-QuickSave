@@ -55,6 +55,7 @@ namespace YggBpQuickSave.Tests
             TestDeepPickupAndDoorLeafRoundTrip();
             TestGarageOrientationPolicy();
             TestAnimatorDiffPolicy();
+            TestPrefabResolutionPolicy();
 
             Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
             return _failed == 0 ? 0 : 1;
@@ -1013,6 +1014,57 @@ namespace YggBpQuickSave.Tests
             var nd = back?.RoomDiffs?["A5#0"]?.Nodes?[0];
             Assert(nd != null && nd.AnimatorStateHash == -123456789 && Math.Abs((nd.AnimatorNormalizedTime ?? 0f) - 1f) < 0.001f,
                 "NodeDiff AnimatorStateHash & AnimatorNormalizedTime round-trip cleanly");
+        }
+
+        private static void TestPrefabResolutionPolicy()
+        {
+            Console.WriteLine("\n[TestPrefabResolutionPolicy]");
+
+            // Root Bedroom prefab asset must strictly outscore nested child "Guest Bedroom/_GAMEPLAY/Guess Bedroom Effects/Bedroom"
+            int nestedBedroom = PrefabResolutionPolicy.ScoreGenericPrefabCandidate(
+                isAsset: true, isRoot: false, hasRoomComponent: false, childCount: 0);
+            int rootBedroom = PrefabResolutionPolicy.ScoreGenericPrefabCandidate(
+                isAsset: true, isRoot: true, hasRoomComponent: true, childCount: 5);
+            Assert(rootBedroom > nestedBedroom, "Generic prefab resolution: root Bedroom strictly beats nested Guess Bedroom Effects/Bedroom");
+
+            // Room prefab resolution must outright reject nested children inside other prefabs
+            int nestedBedroomRoomScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                isAsset: true, isRoot: false, hasRoomComponent: false, childCount: 0, isActiveInScene: false);
+            int rootBedroomRoomScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                isAsset: true, isRoot: true, hasRoomComponent: true, childCount: 5, isActiveInScene: false);
+            int emptyNonRoomAssetScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                isAsset: true, isRoot: true, hasRoomComponent: false, childCount: 0, isActiveInScene: false);
+            int customTemplateScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                isAsset: false, isRoot: false, hasRoomComponent: true, childCount: 6, isActiveInScene: false);
+            int activePlacedRoomScore = PrefabResolutionPolicy.ScoreRoomPrefabCandidate(
+                isAsset: false, isRoot: false, hasRoomComponent: true, childCount: 6, isActiveInScene: true);
+
+            Assert(nestedBedroomRoomScore < 0, "Room prefab resolution rejects nested prefab child");
+            Assert(emptyNonRoomAssetScore < 0, "Room prefab resolution rejects 0-child non-Room asset");
+            Assert(rootBedroomRoomScore > customTemplateScore && customTemplateScore > 0,
+                "Room prefab resolution accepts root vanilla Room prefab and inactive custom template (preferring root asset)");
+            Assert(activePlacedRoomScore < 0, "Room prefab resolution rejects active live room in scene");
+
+            // RoomEngineStateOverride guard: never overwrite valid matching Room Prefab; DO repair invalid or upgraded ones
+            Assert(!PrefabResolutionPolicy.ShouldReplaceRoomEnginePrefab("Bedroom", currentIsValidRoomPrefab: true, "Bedroom"),
+                "ShouldReplaceRoomEnginePrefab skips overwrite when valid Bedroom prefab already matches");
+            Assert(PrefabResolutionPolicy.ShouldReplaceRoomEnginePrefab("Bedroom", currentIsValidRoomPrefab: false, "Bedroom"),
+                "ShouldReplaceRoomEnginePrefab repairs corrupted nested Bedroom reference");
+            Assert(PrefabResolutionPolicy.ShouldReplaceRoomEnginePrefab("Parlor", currentIsValidRoomPrefab: true, "Funeral Parlor"),
+                "ShouldReplaceRoomEnginePrefab replaces prefab when upgraded to a different variant");
+            Assert(!PrefabResolutionPolicy.ShouldReplaceRoomEnginePrefab("Bedroom", currentIsValidRoomPrefab: true, ""),
+                "ShouldReplaceRoomEnginePrefab ignores empty desired name");
+
+            // Prefab path split for nested prefab asset references
+            Assert(!PrefabResolutionPolicy.TrySplitPrefabPath("Bedroom", out _, out _),
+                "Root prefab spec does not split");
+            Assert(PrefabResolutionPolicy.TrySplitPrefabPath("Guest Bedroom/_GAMEPLAY/Guess Bedroom Effects/Bedroom", out string root, out string rel)
+                && root == "Guest Bedroom" && rel == "_GAMEPLAY/Guess Bedroom Effects/Bedroom",
+                "Nested prefab spec splits cleanly into root and relative child path");
+            Assert(!PrefabResolutionPolicy.TrySplitPrefabPath("/Bedroom", out _, out _),
+                "Leading slash spec rejected");
+            Assert(!PrefabResolutionPolicy.TrySplitPrefabPath("Bedroom/", out _, out _),
+                "Trailing slash spec rejected");
         }
     }
 }
